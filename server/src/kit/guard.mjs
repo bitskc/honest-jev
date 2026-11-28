@@ -3503,6 +3503,20 @@ function rdRootOrHome(aIn, home, segments, cwd = "") {
 }
 const ATTACHED_HERE_RE = /^\d*<<<(?=.)/; // the operator of an attached here-string word, up to its content (`<<</`)
 const BARE_HERE_RE = /^\d*<<<$/; // a bare operator: the next word is the content
+const BARE_REDIR_RE = /^(?:\d+|&)?(?:<<-?|<>|>>|>\||>&|<&|[<>])$/; // a redirect operator whose target is the next word (here-strings have their own rule)
+/** The strings a xargs/parallel stage substitutes the item for: `{}` always, plus `-I X`, `-IX`, `-i`, `-iX`, `--replace[=X]`. A
+ *  superset on purpose (any word of the segment): it only moves a here-string content from operand to option, which blocks more. */
+function replaceStrings(seg) {
+  const t = wordsQ(seg).t;
+  if (!t.some((w) => /^(?:xargs|parallel)$/.test(base(w)))) return [];
+  const out = ["{}"];
+  for (let i = 0; i < t.length; i++) {
+    const w = t[i];
+    if (w === "-I") { if (i + 1 < t.length) out.push(t[i + 1]); } else if (/^-[Ii]./.test(w)) out.push(w.slice(2));
+    else if (w.startsWith("--replace=")) out.push(w.slice(10));
+  }
+  return out;
+}
 function rdHit(seg, home, depth = 0, segments = [seg], cwd = "") {
   // The same resolveCommand walk every rule uses (keywords, wrappers, indirections, elevation): the
   // old rdCommand peeled its own subset and silently missed anything outside it (doas worked, stdbuf
@@ -3521,19 +3535,29 @@ function rdHit(seg, home, depth = 0, segments = [seg], cwd = "") {
   // `<<<'/'`); only an unquoted operator counts (`'<<</'` is a file name). The content is never argv, so it is never rm's `--` (`rm <<<--
   // -rf ~` still has `-rf` as an option). An attached content is no option either; a bare one keeps the reading main gave it (`rm <<< -rf
   // ~` blocks on main) as an option word, so that nothing that blocked stops blocking, but only before a real `--` (bash gives rm no `-r`
-  // in `rm -- <<< -rf ~`, and main read that content as an operand).
-  const raws = argsRaw.some((a) => a.includes("<<<")) ? pushView(seg, argsRaw).raws : null;
+  // in `rm -- <<< -rf ~`, and main read that content as an operand). A `--` counts as that real end-of-options word only when it is
+  // an argv word of rm: not the target of a redirect (`rm 2> -- ...`), and not after a xargs/parallel replace string that the content
+  // fills (`xargs -I{} rm {} -- ~ <<< -rf` runs `rm -rf -- ~`).
+  const raws = argsRaw.some((a) => /[<>]/.test(a)) ? pushView(seg, argsRaw).raws : null;
+  const repl = replaceStrings(seg);
   const args = [];
   const attached = [];
   const bare = [];
+  let dd = -1; // index in args of the real `--`
   for (let i = 0; i < argsRaw.length; i++) {
     const src = raws?.[i] ?? argsRaw[i];
     if (BARE_HERE_RE.test(src)) {
-      if (i + 1 < argsRaw.length) (args.includes("--") ? attached : bare).push(rdUnquote(argsRaw[++i])); // after a real `--` a content is an operand only
+      // after a real `--` that no replace string precedes, a content is an operand only
+      const after = dd >= 0 && !args.slice(0, dd).some((a) => repl.some((r) => a.includes(r)));
+      if (i + 1 < argsRaw.length) (after ? attached : bare).push(rdUnquote(argsRaw[++i]));
     } else if (ATTACHED_HERE_RE.test(src)) attached.push(rdUnquote(argsRaw[i].replace(ATTACHED_HERE_RE, "")));
-    else args.push(rdUnquote(argsRaw[i]));
+    else {
+      const w = rdUnquote(argsRaw[i]);
+      if (w === "--" && dd < 0 && !(i > 0 && BARE_REDIR_RE.test(raws?.[i - 1] ?? argsRaw[i - 1]))) dd = args.length;
+      args.push(w);
+    }
   }
-  const end = args.includes("--") ? args.indexOf("--") : args.length;
+  const end = dd >= 0 ? dd : args.length;
   const opts = [...args.slice(0, end), ...bare].filter((a) => a.startsWith("-"));
   const operands = [...args.slice(0, end), ...bare].filter((a) => !a.startsWith("-")).concat(attached, args.slice(end + 1));
   if (!opts.some((a) => a === "--recursive" || (!a.startsWith("--") && /r/i.test(a)))) return null;

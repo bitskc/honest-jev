@@ -729,6 +729,18 @@ test("I48: after rm's real `--` a bare here-string content is never an option; b
   for (const c of ["rm <<< -rf ~", "rm <<< -rf -- ~", "rm -rf -- <<< ~", "rm -rf ~ -- <<< x"]) await blockRoot(c);
 });
 
+test("I53: a `--` that is a redirect target or follows a xargs/parallel replace string is not rm's end-of-options", async () => {
+  // bash: the redirect eats `--`; under xargs the content fills the placeholder and runs `rm -rf -- ~`
+  for (const c of [
+    "rm 2> -- <<< -rf ~", "xargs rm 2> -- <<< -rf ~", "rm > -- <<< -rf ~", "rm < -- <<< -rf ~",
+    "xargs -I{} rm {} -- ~ <<< -rf", "xargs -i rm {} -- ~ <<< -rf", "xargs -IX rm X -- ~ <<< -rf", "xargs --replace rm {} -- ~ <<< -rf",
+    "parallel rm {} -- ~ <<< -rf", "xargs --replace=Q rm Q -- ~ <<< -rf", "xargs -I{} rm {} -- / <<< -rf",
+  ]) await blockRoot(c); // the bare reading blocks, as the same rows did before F27
+  await blockRoot("echo -rf | xargs -I{} rm {} -- /"); // control: unchanged
+  await blockRoot("rm 2> -- -rf ~"); // a redirect-target `--` no longer hides the option behind it
+  for (const c of ["xargs -I{} rm {} -- x <<< -rf", "rm -- <<< -rf ~", "xargs rm -- <<< -rf ~", "rm '>' -- -rf ~"]) await allowWould(c); // no root, a real `--` with no placeholder, or a quoted `'>'` that is a file name, not a redirect
+});
+
 test("I50: a here-string operator with no word after it names nothing and never throws", async () => {
   for (const c of ["rm -rf ~ <<<", "rm -rf / 0<<<", "xargs rm -rf ~ <<<", "rm -r ~ 2<<<"]) await blockRoot(c); // the bound `i + 1 < argv.length`
   await allowClean("rm -rf <<<");
