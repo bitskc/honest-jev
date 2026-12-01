@@ -1,6 +1,6 @@
 {
   "name": "honest-jev",
-  "version": "0.3.6",
+  "version": "0.4.0",
   "description": "Jev decision tools for coding agents: command guard (local rules, no server), dispatch sizing, verify-before-done, PR and issue triage, and, experimental, Honest Jev \u2014 the claims-vs-evidence layer with off/soft/standard/strict levels (off until you switch it) and a statusline badge.",
   "author": {
     "name": "bitskc / Andy Hayes",
