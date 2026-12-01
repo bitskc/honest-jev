@@ -5,6 +5,8 @@ description: Use the jev-mcp kit_decide tool when an agent, in any domain, must 
 
 # jev-decide (kit_decide)
 
+> **Experimental.** Opt-in; outside the guard's default wiring (see README).
+
 `kit_decide` runs a **decision spec** you pass in the call: an ordered rule table over (a) **facts** you supply, which rules test deterministically, and (b) **questions** Jev answers about the **state** you supply. First matching rule wins. A rule that needs only facts decides with **no model call**. Otherwise there is **one** Jev call, bounded by `budget_ms`, and the table turns its answers into a decision.
 
 It is for decisions with a handful of named outcomes: `read_only` / `full_agent`, `auto_send` / `human_review` / `hold`, `proceed` / `ask_user` / `block`. It is not a planner, and it never writes or runs anything: it returns a decision and your code acts on it.
