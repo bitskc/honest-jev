@@ -28,6 +28,7 @@ const RAN_LABELS = ["approved", "asked_ran"];
 const REVIEW_LABELS = ["caught", "noise"]; // a human's verdict on a catch; kept apart from the ask outcome so neither hides the other
 const DISPATCH_LABELS = ["followed", "overridden"];
 const ROTATED_RE = /\.\d{8}T\d{12}Z-\d+$/;
+const ASK_TOOLS = ["kit_guard_command", "kit_decide"]; // kit_decide asks come from a user policy gate, not from the guard's own rules
 const KIT_TOOLS = {
   kit_guard_command: "no rows (no decisions went through a guard hook that writes the ledger)",
   kit_verify_done: "no ledger writer in v1 (the Stop gate, the stop-gate release, would be the writer); its decisions exist only in the Worker response and log line",
@@ -94,12 +95,21 @@ const finite = (v) => (typeof v === "number" && Number.isFinite(v) ? v : null);
 function quantile(sorted, q) { if (!sorted.length) return null; return sorted[Math.min(sorted.length - 1, Math.max(0, Math.ceil(q * sorted.length) - 1))]; }
 const sourceOf = (o) => (o.source === "host_observed" ? "host-observed" : "self-reported");
 
+/** Why a `--since` value is unusable: "format" (not an ISO date or timestamp), "calendar" (right shape, not a real day: 2026-02-30, 2026-13-01), or null when usable. */
+export function sinceProblem(s) {
+  const t = String(s ?? "").trim();
+  const m = /^(\d{4})-(\d{2})-(\d{2})(?:T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,6})?)?(?:Z|[+-]\d{2}:\d{2})?)?$/.exec(t);
+  if (!m) return "format";
+  const y = +m[1], mo = +m[2], d = +m[3];
+  const leap = (y % 4 === 0 && y % 100 !== 0) || y % 400 === 0;
+  if (mo < 1 || mo > 12 || d < 1 || d > [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][mo - 1]) return "calendar";
+  return Number.isFinite(sinceMs(t)) ? null : "format";
+}
+const sinceMs = (t) => Date.parse(/T/.test(t) && !/(?:Z|[+-]\d{2}:\d{2})$/.test(t) ? `${t}Z` : t);
+
 /** `--since` value as epoch ms: an ISO date (`2026-11-20`, 00:00 UTC) or timestamp (no zone = UTC), else null. */
 export function parseSince(s) {
-  const t = String(s ?? "").trim();
-  if (!/^\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,6})?)?(?:Z|[+-]\d{2}:\d{2})?)?$/.test(t)) return null;
-  const ms = Date.parse(/T/.test(t) && !/(?:Z|[+-]\d{2}:\d{2})$/.test(t) ? `${t}Z` : t);
-  return Number.isFinite(ms) ? ms : null;
+  return sinceProblem(s) === null ? sinceMs(String(s).trim()) : null;
 }
 
 /** Epoch ms a rotated generation was rotated (its name's UTC stamp), or null for any other file name. */
@@ -108,11 +118,14 @@ export function rotatedAt(file) {
   return m ? Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], +m[6]) : null;
 }
 
-export function buildReport(decisions, outcomes, { priceTable = null, since = null } = {}) {
+export function buildReport(decisions, outcomes, { priceTable = null, since = null, skippedGenerations = 0 } = {}) {
   let dropped = 0;
   if (since !== null) {
-    const keep = decisions.filter((d) => { const t = Date.parse(String(d.ts ?? "")); return Number.isFinite(t) && t >= since; });
-    const gone = new Set(decisions.filter((d) => !keep.includes(d)).map((d) => d.decision_id));
+    const keep = [], gone = new Set(); // one pass: kept rows, and the ids of the rows the date dropped
+    for (const d of decisions) {
+      const t = Date.parse(String(d.ts ?? ""));
+      if (Number.isFinite(t) && t >= since) keep.push(d); else gone.add(d.decision_id);
+    }
     dropped = decisions.length - keep.length;
     outcomes = outcomes.filter((o) => !gone.has(o.decision_id)); // the outcome of a row the date dropped is not an orphan
     decisions = keep;
@@ -121,9 +134,10 @@ export function buildReport(decisions, outcomes, { priceTable = null, since = nu
   const byId = new Map(decisions.map((d) => [d.decision_id, d]));
   const latest = new Map(); // latest outcome per decision_id wins (file order breaks timestamp ties)
   const reviewed = new Map(); // the latest caught/noise label per decision_id, separately: a review never replaces the ask outcome, nor the reverse
-  let orphan = 0;
+  let orphan = 0, unmatched = 0;
   for (const o of outcomes) {
-    if (!byId.has(o.decision_id)) { orphan++; continue; }
+    // --since skipped whole rotated generations, so a decision this outcome belongs to may simply not have been read: unmatched, not orphaned
+    if (!byId.has(o.decision_id)) { if (skippedGenerations > 0) unmatched++; else orphan++; continue; }
     const into = REVIEW_LABELS.includes(o.label) ? reviewed : latest;
     const prev = into.get(o.decision_id);
     if (!prev || String(o.ts ?? "") >= String(prev.ts ?? "")) into.set(o.decision_id, o);
@@ -170,17 +184,20 @@ export function buildReport(decisions, outcomes, { priceTable = null, since = nu
 
   // ── Outcome-linked ──
   const withOutcome = (pred) => [...latest.values()].map((o) => ({ o, d: byId.get(o.decision_id) })).filter(({ o, d }) => pred(d, o));
-  const askRows = decisions.filter((d) => d.tool === "kit_guard_command" && d.decision === "ask");
-  const askOutcomes = withOutcome((d, o) => d.tool === "kit_guard_command" && d.decision === "ask" && ASK_LABELS.includes(o.label));
+  const isAsk = (d) => ASK_TOOLS.includes(d.tool) && d.decision === "ask"; // the guard's asks and a user policy gate's asks (kit_decide)
+  const askRows = decisions.filter(isAsk);
+  const askOutcomes = withOutcome((d, o) => isAsk(d) && ASK_LABELS.includes(o.label));
   const answered = askOutcomes.filter(({ o }) => !MACHINE_LABELS.includes(o.label)); // asked_ran counts: answered by running the command
   const ranOf = (xs) => xs.filter(({ o }) => RAN_LABELS.includes(o.label)).length;
   const dispatchRows = decisions.filter((d) => d.tool === "kit_size_dispatch");
   const dispatchOutcomes = withOutcome((d, o) => d.tool === "kit_size_dispatch" && DISPATCH_LABELS.includes(o.label));
   const outcomeLinked = {
-    outcome_rows: new Set([...latest.keys(), ...reviewed.keys()]).size, orphan_outcome_rows: orphan,
+    outcome_rows: new Set([...latest.keys(), ...reviewed.keys()]).size, orphan_outcome_rows: orphan, unmatched_outcome_rows: unmatched,
     ask: askOutcomes.length === 0
       ? { available: false, ask_decisions: askRows.length, note: "unavailable (no Pre/Post correlation)" }
       : { available: true, n: askOutcomes.length, labels: count(askOutcomes, ({ o }) => o.label), sources: count(askOutcomes, ({ o }) => sourceOf(o)),
+          by_tool: Object.fromEntries(ASK_TOOLS.map((t) => [t, askOutcomes.filter(({ d }) => d.tool === t).length])),
+          policy_labels: count(askOutcomes.filter(({ d }) => d.tool === "kit_decide"), ({ o }) => o.label),
           approved: rate(ranOf(answered), answered.length), // approved by the user, or asked and ran (Claude: a declined ask leaves no event and is not here)
           by_rule: Object.fromEntries(Object.entries(groupBy(answered, ({ d }) => d.rule ?? "none")).map(([r, xs]) => [r, { n: xs.length, approved: ranOf(xs) }])) },
     dispatch: dispatchOutcomes.length === 0
@@ -260,8 +277,10 @@ export function renderText(r, { skipped = 0, files = [] } = {}) {
   L.push("    LOWER BOUND: upstream usage comes from the final successful response; retried or timed-out attempts are invisible");
   const ol = r.outcome_linked;
   L.push("", `OUTCOME-LINKED (rows with an outcome label; ${ol.outcome_rows} outcome row(s)${ol.orphan_outcome_rows ? `, ${ol.orphan_outcome_rows} orphaned` : ""})`);
+  if (ol.unmatched_outcome_rows) L.push(`  ${ol.unmatched_outcome_rows} outcome row(s) match no decision in the files read (older generations were skipped by --since)`);
   if (ol.ask.available) {
     L.push(`  guard ask outcomes (n=${ol.ask.n}; sources: ${fmtMap(ol.ask.sources)}): ${fmtMap(ol.ask.labels)}; approved or ran ${fmtRate(ol.ask.approved)} of answered (no_ui and no_ui_allowed excluded; asked_ran counts as answered)`);
+    if (ol.ask.by_tool.kit_decide > 0) L.push(`    of which policy-gate asks: ${ol.ask.by_tool.kit_decide} (${fmtMap(ol.ask.policy_labels)})`);
     L.push("    a declined Claude Code ask fires no event, so it has no outcome here and stays unknown");
     for (const [rule, v] of Object.entries(ol.ask.by_rule)) L.push(`    ${clean(rule)}: approved ${v.approved}/${v.n}`);
   } else L.push(`  guard ask outcomes: ${ol.ask.note} (${ol.ask.ask_decisions} ask decision(s) in ledger)`);
@@ -296,8 +315,12 @@ function main(argv) {
     if (argv[i] === "--json") json = true;
     else if (argv[i] === "--price-table") priceFile = argv[++i];
     else if (argv[i] === "--since") {
-      since = parseSince(argv[++i]);
-      if (since === null) { console.error("jev-report: --since must be an ISO date (YYYY-MM-DD) or timestamp"); return 2; }
+      const raw = argv[++i];
+      since = parseSince(raw);
+      if (since === null) {
+        console.error(sinceProblem(raw) === "calendar" ? `jev-report: --since ${clean(raw)} is not a real calendar date` : "jev-report: --since must be an ISO date (YYYY-MM-DD) or timestamp");
+        return 2;
+      }
     }
     else if (argv[i] === "-h" || argv[i] === "--help") { console.log("usage: jev-report [--json] [--since <ISO date|YYYY-MM-DD>] [--price-table file.json] [ledger.jsonl ...]"); return 0; }
     else files.push(argv[i]);
@@ -312,7 +335,7 @@ function main(argv) {
   // a rotated generation is closed at its stamp: when that is before --since every row in it is older too, so it is not even read
   const read = since === null ? inputs : inputs.filter((f) => { const at = rotatedAt(f); return at === null || at >= since; });
   const { decisions, outcomes, skipped } = readLedgerFiles(read);
-  const report = buildReport(decisions, outcomes, { priceTable, since });
+  const report = buildReport(decisions, outcomes, { priceTable, since, skippedGenerations: inputs.length - read.length });
   console.log(json ? JSON.stringify({ ...report, skipped_lines: skipped }, null, 2) : renderText(report, { skipped, files: read }));
   return 0;
 }

@@ -6,7 +6,7 @@ import { mkdtempSync, writeFileSync, readFileSync, existsSync, symlinkSync } fro
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
-import { buildReport, renderText, readLedgerFiles, ledgerFiles, ledgerEnvError, parseSince, rotatedAt } from "../scripts/jev-report.mjs";
+import { buildReport, renderText, readLedgerFiles, ledgerFiles, ledgerEnvError, parseSince, sinceProblem, rotatedAt } from "../scripts/jev-report.mjs";
 import { hasDecision } from "../scripts/jev-outcome.mjs";
 
 const REPORT = new URL("../scripts/jev-report.mjs", import.meta.url).pathname;
@@ -389,4 +389,150 @@ test("jev-outcome accepts the new labels (no_ui_allowed, asked_ran, caught, nois
   const { decisions, outcomes } = readLedgerFiles([f]);
   assert.equal(outcomes.length, 4);
   assert.deepEqual(rep(decisions, outcomes).outcome_linked.ask.labels, { asked_ran: 1 }); // the latest ask outcome; caught/noise are the review
+});
+
+// ── shrink hardening: linear --since, real calendar dates, unmatched outcomes, policy asks, sanitized review list ──────────────────────────────
+
+test("--since is one linear pass: 200k rows with a mid-range cut finish well under the bound (the quadratic keep.includes() took ~2.7 s here)", () => {
+  const N = 200000, t0 = Date.UTC(2026, 0, 1);
+  const rows = Array.from({ length: N }, (_, i) => ({ v: 1, decision_id: `d-${i}`, tool: "kit_guard_command", decision: "allow", ts: new Date(t0 + i * 60000).toISOString() }));
+  const outs = [outcome("d-5", "approved"), outcome("d-199999", "approved")];
+  const start = performance.now();
+  const r = rep(rows, outs, { since: t0 + (N >> 1) * 60000 });
+  const ms = performance.now() - start;
+  assert.equal(r.observed.decisions, N >> 1);
+  assert.equal(r.real_catches.rows_dropped_by_since, N >> 1);
+  assert.equal(r.outcome_linked.orphan_outcome_rows, 0); // d-5 left with its dropped row; d-199999 was kept
+  assert.ok(ms < 1500, `--since over ${N} rows took ${Math.round(ms)} ms`);
+});
+
+test("--since refuses an impossible calendar date instead of rolling it over; real dates and leap days still parse", () => {
+  for (const bad of ["2026-02-30", "2026-02-29", "2026-13-01", "2026-00-10", "2026-04-31", "2026-11-00", "2026-11-31", "1900-02-29", "2026-02-30T10:00:00Z", "2026-04-31T00:00", "2026-13-01T10:00:00+02:00"]) {
+    assert.equal(parseSince(bad), null, bad);
+    assert.equal(sinceProblem(bad), "calendar", bad);
+  }
+  assert.equal(sinceProblem("11/20/2026"), "format");
+  assert.equal(parseSince("2028-02-29"), Date.UTC(2028, 1, 29));
+  assert.equal(parseSince("2000-02-29"), Date.UTC(2000, 1, 29));
+  assert.equal(parseSince("2026-12-31"), Date.UTC(2026, 11, 31));
+  assert.equal(parseSince("2026-04-30T23:59:59Z"), Date.UTC(2026, 3, 30, 23, 59, 59));
+  assert.equal(parseSince("2026-11-20T10:30"), Date.parse("2026-11-20T10:30:00Z"));
+  const f = file("cal.jsonl", [row()]);
+  for (const bad of ["2026-02-30", "2026-13-01", "2026-04-31", "2026-02-30T10:00:00Z"]) {
+    const r = spawnSync("node", [REPORT, "--since", bad, f], { encoding: "utf8" });
+    assert.equal(r.status, 2, bad);
+    assert.equal(r.stderr.trim(), `jev-report: --since ${bad} is not a real calendar date`);
+    assert.equal(r.stdout, "");
+  }
+  assert.equal(spawnSync("node", [REPORT, "--since", "2026-02-28", f], { encoding: "utf8" }).status, 0);
+  assert.equal(spawnSync("node", [REPORT, "--since", "2028-02-29T00:00:00Z", f], { encoding: "utf8" }).status, 0);
+});
+
+test("CLI: an outcome whose decision is in a generation --since skipped is 'unmatched', not orphaned; with nothing skipped it is orphaned as before", () => {
+  const rotatedDecision = row({ ts: T("05"), decision: "ask", rule: "R7-destructive", host: "omp" });
+  const cur = file("unm.jsonl", [row({ ts: T("21"), decision: "block", rule: "R5-sudo", host: "omp" }), outcome(rotatedDecision.decision_id, "approved", null, "host_observed", T("21", "11"))]);
+  file("unm.jsonl.20261105T100000000001Z-1", [rotatedDecision]); // closed 2026-11-05: skipped by --since 2026-11-20
+  const env = { PATH: process.env.PATH, HOME: dir, JEV_LEDGER: cur };
+  const run = (...a) => spawnSync("node", [REPORT, ...a], { encoding: "utf8", env });
+
+  const skippedJs = JSON.parse(run("--json", "--since", "2026-11-20").stdout).outcome_linked;
+  assert.equal(skippedJs.orphan_outcome_rows, 0);
+  assert.equal(skippedJs.unmatched_outcome_rows, 1);
+  assert.equal(skippedJs.outcome_rows, 0);
+  const skippedText = run("--since", "2026-11-20").stdout;
+  assert.match(skippedText, /^  1 outcome row\(s\) match no decision in the files read \(older generations were skipped by --since\)$/m);
+  assert.doesNotMatch(skippedText, /orphaned/);
+
+  const allJs = JSON.parse(run("--json").stdout).outcome_linked; // nothing skipped: the rotated decision is read and the outcome joins it
+  assert.deepEqual([allJs.orphan_outcome_rows, allJs.unmatched_outcome_rows, allJs.outcome_rows], [0, 0, 1]);
+
+  // a genuine orphan with --since but no skipped generation, and with no --since at all, is still an orphan
+  const cur2 = file("unm2.jsonl", [row({ ts: T("21") }), outcome(id(), "approved", null, "host_observed", T("21", "11"))]);
+  for (const args of [["--since", "2026-11-20"], []]) {
+    const r = spawnSync("node", [REPORT, "--json", ...args, cur2], { encoding: "utf8" });
+    const ol = JSON.parse(r.stdout).outcome_linked;
+    assert.deepEqual([ol.orphan_outcome_rows, ol.unmatched_outcome_rows], [1, 0], args.join(" "));
+    assert.match(spawnSync("node", [REPORT, ...args, cur2], { encoding: "utf8" }).stdout, /1 orphaned/);
+    assert.doesNotMatch(spawnSync("node", [REPORT, ...args, cur2], { encoding: "utf8" }).stdout, /match no decision in the files read/);
+  }
+  // buildReport directly: the option is what switches the bucket
+  const lost = outcome(id(), "approved");
+  assert.deepEqual([rep([row()], [lost]).outcome_linked.orphan_outcome_rows, rep([row()], [lost]).outcome_linked.unmatched_outcome_rows], [1, 0]);
+  const o2 = rep([row()], [lost], { skippedGenerations: 2 }).outcome_linked;
+  assert.deepEqual([o2.orphan_outcome_rows, o2.unmatched_outcome_rows], [0, 1]);
+});
+
+const policyAsk = (o = {}) => row({ tool: "kit_decide", decision: "ask", rule: "P1-no-deploy", host: "omp", ...o });
+test("policy-gate (kit_decide) asks are counted with their outcomes: n, labels, machine answers excluded, asked_ran answered; a policy-only ledger is not 'unavailable'", () => {
+  const p = [policyAsk(), policyAsk(), policyAsk()];
+  const r = rep(p, [outcome(p[0].decision_id, "no_ui_allowed", null, "host_observed"), outcome(p[1].decision_id, "no_ui", null, "host_observed"), outcome(p[2].decision_id, "asked_ran", null, "host_observed")]);
+  const a = r.outcome_linked.ask;
+  assert.equal(a.available, true);
+  assert.equal(a.n, 3);
+  assert.deepEqual(a.labels, { no_ui_allowed: 1, no_ui: 1, asked_ran: 1 });
+  assert.deepEqual(a.by_tool, { kit_guard_command: 0, kit_decide: 3 });
+  assert.deepEqual(a.policy_labels, { no_ui_allowed: 1, no_ui: 1, asked_ran: 1 });
+  assert.deepEqual([a.approved.k, a.approved.n], [1, 1]); // only asked_ran is an answer; the two machine answers are out
+  assert.deepEqual(a.by_rule, { "P1-no-deploy": { n: 1, approved: 1 } });
+  const text = renderText(r);
+  assert.match(text, /^  guard ask outcomes \(n=3; /m);
+  assert.match(text, /^    of which policy-gate asks: 3 \(no_ui_allowed=1, no_ui=1, asked_ran=1\)$/m);
+  assert.match(text, /^    P1-no-deploy: approved 1\/1$/m);
+  assert.doesNotMatch(text, /unavailable \(no Pre\/Post correlation\)/);
+
+  // mixed: the guard's own ask and a policy ask each keep their own tally
+  const g = row({ decision: "ask", rule: "R7-destructive" }), q = policyAsk({ rule: "P2-prod-db" });
+  const m = rep([g, q], [outcome(g.decision_id, "approved", null, "host_observed"), outcome(q.decision_id, "denied", null, "host_observed")]).outcome_linked.ask;
+  assert.deepEqual(m.by_tool, { kit_guard_command: 1, kit_decide: 1 });
+  assert.deepEqual(m.policy_labels, { denied: 1 });
+  assert.deepEqual([m.approved.k, m.approved.n], [1, 2]);
+  assert.deepEqual(Object.keys(m.by_rule).sort(), ["P2-prod-db", "R7-destructive"]);
+
+  // no policy ask: no policy line
+  const only = rep([g], [outcome(g.decision_id, "approved", null, "host_observed")]);
+  assert.deepEqual(only.outcome_linked.ask.by_tool, { kit_guard_command: 1, kit_decide: 0 });
+  assert.doesNotMatch(renderText(only), /policy-gate asks/);
+
+  // asks without any outcome: unavailable, and the note counts the ask rows of both tools
+  const none = rep([g, q]).outcome_linked.ask;
+  assert.equal(none.available, false);
+  assert.equal(none.ask_decisions, 2);
+  assert.match(renderText(rep([q])), /unavailable \(no Pre\/Post correlation\) \(1 ask decision/);
+
+  // policy rows are not Real catches, however they ended
+  const rc = rep([q, g], [outcome(q.decision_id, "asked_ran", null, "host_observed"), outcome(g.decision_id, "asked_ran", null, "host_observed")], { since: parseSince("2026-11-01") }).real_catches;
+  assert.deepEqual([rc.approved_asks.n, rc.review.length], [1, 1]);
+  assert.equal(rc.review[0].decision_id, g.decision_id);
+});
+
+test("Real catches review list: ESC, BEL, bidi overrides and C1 controls in host, rule and ts never reach the text; JSON keeps them escaped and round-trips", () => {
+  // Date.parse ignores a parenthesised comment in the legacy date form, so a hostile ts can still pass --since and reach the review list
+  const hostileTs = "Nov 21 2026 10:00:00 UTC (\x1b[2J\x1b]0;pwn\x07\u202e\u0085)";
+  const hostile = row({ ts: hostileTs, decision: "block", host: "om\x1b[31mp\u202e\x07\u009b", rule: "R1-\x1b[2Jsecret\x1b]0;x\x07\u202d-exposure\u0001" });
+  const asked = row({ ts: T("22"), decision: "ask", host: "claude-\u202ecode", rule: "R7-\x07destr\x1b[0mu\u0085ctive" });
+  const outs = [outcome(asked.decision_id, "asked_ran", null, "host_observed")];
+  const report = rep([hostile, asked], outs, { since: parseSince("2026-11-20") });
+  assert.equal(report.real_catches.review.length, 2); // both made it into the review list
+  const text = renderText(report);
+  const after = text.slice(text.indexOf("  review list ("));
+  const reviewLines = after.split("\n").slice(1);
+  assert.equal(reviewLines.length, 2);
+  assert.doesNotMatch(text, /[\x00-\x09\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/); // every character in the text but the newlines
+  assert.ok(!text.includes("\x1b") && !text.includes("\x07") && !text.includes("\u202e"));
+  const askedLine = reviewLines.find((l) => l.includes(asked.decision_id));
+  assert.equal(askedLine, `    ${T("22")} claude-code R7-destructive ${asked.decision_id} ask`);
+  const hostileLine = reviewLines.find((l) => l.includes(hostile.decision_id));
+  assert.match(hostileLine, new RegExp(`^ {4}Nov 21 2026 10:00:00 UTC \\(\\]0;pwn\\) om.?p`)); // control characters are gone, the printable rest stays
+  assert.ok(hostileLine.endsWith(`${hostile.decision_id} block`));
+
+  const f = file("hostile.jsonl", [hostile, asked, outcome(asked.decision_id, "asked_ran", null, "host_observed")]);
+  const out = spawnSync("node", [REPORT, "--json", "--since", "2026-11-20", f], { encoding: "utf8" }).stdout;
+  assert.doesNotMatch(out, /[\x00-\x09\x0b-\x1f]/); // JSON escapes every C0 control (the pretty-printer's own newlines aside)
+  assert.match(out, /\\u001b/);
+  const rev = JSON.parse(out).real_catches.review.find((x) => x.decision_id === hostile.decision_id);
+  assert.equal(rev.ts, hostileTs);
+  assert.equal(rev.host, hostile.host);
+  assert.equal(rev.rule, hostile.rule);
+  const cliText = spawnSync("node", [REPORT, "--since", "2026-11-20", f], { encoding: "utf8" }).stdout;
+  assert.doesNotMatch(cliText, /[\x00-\x09\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/);
 });

@@ -15,11 +15,12 @@ server is called down for 60 s: local allows then stand locally with no server c
 With the model path OFF none of that runs: no /health fetch, no kit_guard_command, no trust notices. A command the rules flag but cannot
 judge (decided_by fail_open: an R10 flag, an ambiguous secret path) is allowed and its row says so (`would_have:"ask"`,
 fail_reason `no_upstream`: nobody was asked); an ask the shrunk rules convert to an allow carries the same `would_have:"ask"`.
-Oversize (shrink plan 1.6): a `command` over 20000 chars is cut to its first 20000 chars and the local rules judge that prefix: block
-and ask stand, anything else is allowed with the row `fail_open` / `oversize` / `would_have:"ask"`. Known limit: a block-class pattern
-after char 20000 of a command is invisible. A `file_path` over 2000 chars is judged in full locally (it is an identifier; no server is
-involved when the model path is off) and is cut only for a server call. With no local rules to judge the prefix an oversize command
-asks, as before.
+Oversize (shrink plan 1.6, whole-command): the local rules judge the WHOLE `command` up to LOCAL_COMMAND_CAP = 40000 chars (no prefix cut:
+padding cannot hide a pattern). Over the server schema cap (CAPS["command"] = 20000) the command is never sent to a server; block and ask stand,
+anything else is allowed with the row `fail_open` / `oversize` / `would_have:"ask"`. Over 40000 chars the rules are not run and the answer is
+an ask (fail closed): a block-class pattern is invisible only there. With no local reply (the rules could not run or ran out of time) an
+oversize command also asks. A `file_path` over 2000 chars is judged in full locally (it is an identifier; no server is involved when the
+model path is off) and is cut only for a server call.
 Prints Claude Code's PreToolUse decision JSON:
 
     allow -> no output, exit 0 (the normal permission flow continues)
@@ -49,8 +50,9 @@ Env:
   JEV_GUARD_ASK_AT     risk threshold sent as ask_at (server default 0.65)
   JEV_GUARD_HOME       the user's home dir to send as `home` (default $HOME)
   JEV_GUARD_DEBUG      1 = explain on stderr
-  JEV_GUARD_LOCAL      off = skip the local rules and send every call to the server (the pre-local-first behaviour; needs JEV_GUARD_MODEL=on
-                       to mean anything: with the model path off nothing judges the command). Default: on.
+  JEV_GUARD_LOCAL      off = skip the local rules and send every call to the server (the pre-local-first behaviour). With a server configured
+                       (https URL + token) this turns the model path on by itself, with a one-line notice once per session; with no server
+                       nothing judges the command (allowed, fail_open / client_config). Default: on.
   JEV_GUARD_LOCAL_TIMEOUT  seconds for the local rules process, default 1.5 (clamped to 0.1..1.5)
   JEV_GUARD_RULES      absolute path of a guard.mjs to use as the local rules (tests); default: the rules of this hook's own release
   JEV_POLICY_USER      user policy layer file (default $XDG_CONFIG_HOME/jev/policy.json). Only when it contains a `trigger` does the
@@ -220,9 +222,13 @@ def _http():
         _http_state = (urllib.request, urllib.error, urllib.request.build_opener(_NoRedirect))
     return _http_state
 
-# Server-side input caps (server/src/kit/tools.mjs). The server would reject anything longer, and a rejection must not turn into a silent allow,
-# so guard_outcome cuts or judges over-long input itself (see there): `command` is judged on its first CAPS["command"] chars, a `file_path` whole.
+# Server-side input caps (server/src/kit/tools.mjs). The server would reject anything longer, and a rejection must not turn into a silent allow, so
+# guard_outcome cuts or judges over-long input itself (see there): cwd, home and description are cut, a `file_path` is judged whole locally and cut only
+# for a server call, and a `command` is never cut: the local rules judge it whole up to LOCAL_COMMAND_CAP, and a server never sees one over CAPS["command"].
 CAPS = {"command": 20000, "file_path": 2000, "cwd": 1000, "home": 500, "description": 1000}
+# The local rules judge a command whole up to this many chars; above it they are not run and the answer is an ask. Measured: the worst adversarial
+# shape at 40k chars takes ~0.64 s end to end through the runner against the 1.5 s local budget; real corpus: 28 of 94,448 commands exceed 20k, max 55k.
+LOCAL_COMMAND_CAP = 40000
 
 
 class ServerRejected(Exception):
@@ -375,6 +381,7 @@ class Outcome(object):
 
 LOCAL_SETTLED = ("prefilter", "fail_closed")
 LOCAL_NOTICE = "Jev guard · no server: JEV_MCP_URL / JEV_MCP_TOKEN unset; an unclear command was allowed with no model check. Fix: run install.sh --doctor."
+LOCAL_OFF_NOTICE = "Jev guard · JEV_GUARD_LOCAL=off: every command goes to the server to be judged (model path on)."
 
 
 def model_on():
@@ -385,6 +392,11 @@ def model_on():
 
 def local_enabled():
     return os.environ.get("JEV_GUARD_LOCAL", "").strip().lower() != "off"
+
+
+def local_off_model():
+    """JEV_GUARD_LOCAL=off with a server configured: the user chose server-only judging, so the model path is on without JEV_GUARD_MODEL=on."""
+    return not local_enabled() and server_configured()
 
 
 def local_timeout():
@@ -704,16 +716,27 @@ def local_outcome(local):
     return out
 
 
-def oversize_outcome(local, length):
-    """A `command` over its cap, judged on its first CAPS["command"] chars (shrink plan 1.6; known limit: a block-class pattern after the cut is
-    invisible). The local rules' block or ask stands. Anything else is an allow whose row says it was flagged only for its size. With no local
-    result nothing judged the prefix, and the answer is the old one: ask."""
-    cap = CAPS["command"]
+def oversize_outcome(local, length, what="command"):
+    """A `command` over CAPS["command"] (never sent to a server), judged whole by the local rules up to LOCAL_COMMAND_CAP (shrink plan 1.6; above
+    it the rules were not run: `local` is None). The local rules' block or ask stands. Anything else is an allow whose row says it was flagged
+    only for its size. With no local result nothing judged the command, and the answer is an ask (fail closed). `what` is "file_path" for a path over
+    its cap that no local rule judged: a server would see only a cut copy of it, so it is an ask too, never a server call."""
     if local is None:
+        if what == "file_path":
+            why = "file path is %d chars and the local rules did not judge it; a server takes at most %d." % (length, CAPS["file_path"])
+            if MODE == "shadow":
+                return Outcome("allow", row=dict(decision="ask", decided_by="fail_closed", fail_reason="oversize", enforced=False, would_have="ask"),
+                               stderr="jev-guard (shadow): would ask: file path exceeds %d chars\n" % CAPS["file_path"])
+            msg = hook_msg("oversize", why)
+            return Outcome("ask", render_msg(msg, "ask"), row=dict(decision="ask", decided_by="fail_closed", fail_reason="oversize"), msg=msg)
         if MODE == "shadow":
             return Outcome("allow", row=dict(decision="ask", decided_by="fail_closed", fail_reason="oversize", enforced=False, would_have="ask"),
-                           stderr="jev-guard (shadow): would ask: command exceeds %d chars\n" % cap)
-        msg = hook_msg("oversize", "command is %d chars; the guard judges at most %d." % (length, cap))
+                           stderr="jev-guard (shadow): would ask: command exceeds %d chars\n" % (LOCAL_COMMAND_CAP if length > LOCAL_COMMAND_CAP else CAPS["command"]))
+        if length > LOCAL_COMMAND_CAP:
+            why = "command is %d chars; the guard judges at most %d." % (length, LOCAL_COMMAND_CAP)
+        else:
+            why = "command is %d chars and the local rules could not judge it in time." % length
+        msg = hook_msg("oversize", why)
         return Outcome("ask", render_msg(msg, "ask"), row=dict(decision="ask", decided_by="fail_closed", fail_reason="oversize"), msg=msg)
     if local.get("decision") != "allow":
         return reply_outcome(local)
@@ -725,19 +748,40 @@ def oversize_outcome(local, length):
 def guard_outcome(args):
     """The guard path: the local rules decide; with the model path on (JEV_GUARD_MODEL=on) what they cannot settle goes on to
     kit_guard_command, and a local allow is checked against the server's rules. Returned as an Outcome."""
-    # Over-long input (shrink plan 1.6) is no longer asked about. cwd, home and description are cut to the server schema's caps; `command` is cut
-    # and judged on its prefix (oversize_outcome); `file_path` stays whole for the local rules and is cut only for a server call (server_args).
+    # Over-long input (shrink plan 1.6) is no longer asked about. cwd, home and description are cut to the server schema's caps; a `command` over
+    # CAPS["command"] is never cut: up to LOCAL_COMMAND_CAP the local rules judge it whole (oversize_outcome), above it they are not run and the
+    # answer is an ask; `file_path` stays whole for the local rules and is cut only for a server call (server_args).
     oversize = None
     for key, cap in CAPS.items():
-        if key != "file_path" and key in args and len(args[key]) > cap:
-            if key == "command":
-                oversize = len(args[key])
+        if key not in ("command", "file_path") and key in args and len(args[key]) > cap:
             args[key] = args[key][:cap]
-    local = run_local(args)
+    if "command" in args and len(args["command"]) > CAPS["command"]:
+        oversize = len(args["command"])
+    local = None
+    if oversize is None or oversize <= LOCAL_COMMAND_CAP:
+        local = run_local(args)
     if oversize is not None:
         return oversize_outcome(local, oversize)
-    if not model_on():
+    if local is None and len(args.get("file_path", "")) > CAPS["file_path"]:
+        return oversize_outcome(None, len(args["file_path"]), "file_path")
+    flipped = not model_on() and local_off_model()
+    if not model_on() and not flipped:
         return local_outcome(local)
+    out = _model_outcome(args, local)
+    if flipped and out.notice is None and local_off_notice():
+        out.notice = LOCAL_OFF_NOTICE
+    return out
+
+
+def local_off_notice():
+    """True once per session (its own marker): say that JEV_GUARD_LOCAL=off sent the command to the server."""
+    try:
+        return bool(_ledger is not None and _ledger.mark_once("notice-local-off-" + _session_key()))
+    except Exception:
+        return False
+
+
+def _model_outcome(args, local):
     unclear = local_unclear(local)
     trust = None  # set only when a local ALLOW needs the server's rules fingerprint before it can stand
     if local is not None and not unclear and local.get("decided_by") in LOCAL_SETTLED:
@@ -752,7 +796,8 @@ def guard_outcome(args):
             # The server is called down: the local allow stands, unverified, with no server call. The row says what is true: the local rules
             # allowed it and the server was not consulted (fail_open, with the closed code of the failure that opened the window).
             note("local allow stands: the server is called down for the next minute")
-            return Outcome("allow", row=dict(decision="allow", decided_by="fail_open", fail_reason=server_down() or "client_network", enforced=True),
+            hint, would = flag_of(local, unclear)
+            return Outcome("allow", reply=hint, row=dict(decision="allow", decided_by="fail_open", fail_reason=server_down() or "client_network", enforced=True, would_have=would),
                            notice=trust_notice("down"))
         note("local allow not final: the local rules %s the server's; asking the server" % ("differ from" if trust == "mismatch" else "could not be verified against"))
     out = server_outcome(args, local, unclear, verifying=trust is not None)
@@ -761,11 +806,19 @@ def guard_outcome(args):
     return out
 
 
+def flag_of(local, unclear):
+    """What the ledger row of an allow that went on without a server decision can still say: (the rule that flagged it as {"rule": id}, or None;
+    `would_have`). A local allow that converted or flagged an ask (would_have "ask") keeps saying so, like the omp hook; the rule id is kept when the
+    command was flagged or unclear (a rule id, never text)."""
+    would = "ask" if local is not None and local.get("decision") == "allow" and local.get("would_have") == "ask" else None
+    hint = {"rule": local.get("rule")} if (unclear or would) and isinstance(local.get("rule"), str) else None
+    return hint, would
+
+
 def server_outcome(args, local, unclear, verifying=False):
     """The server half of the guard path: send the command to kit_guard_command, and say what stands when it cannot be consulted. `verifying` =
     the call is made only because a local allow could not be verified (it may open the server-down window; an unclear command never does)."""
-    # What the ledger row of a command that goes on without a decision can still say: which rule flagged it (a rule id, never text).
-    hint = {"rule": local.get("rule")} if unclear and isinstance(local.get("rule"), str) else None
+    hint, would = flag_of(local, unclear)
     # `unclear` can hold while the local reply is already an ask (a rule asked on one reading, the model question came from the other):
     # if the server then cannot be consulted, that ask is the decision. Never an allow only because nobody answered the model question.
     stands = local if unclear and local.get("decision") in ("ask", "block") else None
@@ -782,7 +835,7 @@ def server_outcome(args, local, unclear, verifying=False):
             # log tells it from "unclear, no server" (those rows have a reply from the rules; these have none).
             return local_down_outcome()
         notice = LOCAL_NOTICE if unclear and e.code == "client_config" and first_unclear_in_session() else None
-        return Outcome("allow", reply=hint, row=dict(decision="allow", decided_by="fail_open", fail_reason=e.code, enforced=True), notice=notice)
+        return Outcome("allow", reply=hint, row=dict(decision="allow", decided_by="fail_open", fail_reason=e.code, enforced=True, would_have=would), notice=notice)
     except (ServerRejected, RedirectRefused) as e:  # server reachable but refused/redirected the call: ask, never allow silently
         if MODE == "shadow":
             return Outcome("allow", row=dict(decision="ask", decided_by="fail_closed", fail_reason="client_rejected", enforced=False, would_have="ask"),
@@ -795,7 +848,7 @@ def server_outcome(args, local, unclear, verifying=False):
             open_server_down(e)  # a network-class failure of an allow's verification call: the server is down for the next minute
         if stands is not None:
             return reply_outcome(stands)
-        return Outcome("allow", reply=hint, row=dict(decision="allow", decided_by="fail_open", fail_reason=_ledger.fail_reason_for(e) if _ledger else "client_network", enforced=True))
+        return Outcome("allow", reply=hint, row=dict(decision="allow", decided_by="fail_open", fail_reason=_ledger.fail_reason_for(e) if _ledger else "client_network", enforced=True, would_have=would))
     finally:
         try:
             signal.setitimer(signal.ITIMER_REAL, 0)
@@ -1040,7 +1093,9 @@ def conclude(g, policy):
 # ── outcome of an ask: PostToolUse / PostToolUseFailure (shrink plan 1.9) ───────────────────────────────────────────────
 OUTCOME_EVENTS = ("PostToolUse", "PostToolUseFailure")
 ASKED_LABEL = "asked_ran"
-ASK_NOTE_PREFIX = "asked-"
+# Only names that are exactly this prefix + a plain id are ever pruned (a user's own file in a custom ledger directory never matches).
+ASK_NOTE_PREFIX = "jev-ask-note-"
+ASK_NOTE_NAME_RE = re.compile(re.escape(ASK_NOTE_PREFIX) + r"[A-Za-z0-9_-]{1,64}")
 TOOL_USE_ID_RE = re.compile(r"[A-Za-z0-9_-]{1,64}")
 
 
@@ -1054,7 +1109,8 @@ def ask_note_path(tool_use_id):
 
 def stash_ask(tool_use_id, row_ids):
     """Keep the ledger row ids of an ask (a list of UUIDs, nothing else) under the call's tool_use_id: private 0600 file, written
-    atomically, in the ledger's own directory. Notes older than 14 days are removed like the notice markers. Never raises."""
+    atomically, in the ledger's own directory. Notes older than 14 days are removed (only a regular file named exactly `jev-ask-note-<id>`).
+    Never raises."""
     ids = [i for i in row_ids if isinstance(i, str)]
     path = ask_note_path(tool_use_id)
     if path is None or not ids:
@@ -1081,8 +1137,10 @@ def stash_ask(tool_use_id, row_ids):
     try:
         now = time.time()
         for n in os.listdir(d):
-            if n.startswith(ASK_NOTE_PREFIX) and now - os.lstat(os.path.join(d, n)).st_mtime > _ledger.MARKER_MAX_AGE:
-                os.unlink(os.path.join(d, n))
+            if ASK_NOTE_NAME_RE.fullmatch(n):
+                st = os.lstat(os.path.join(d, n))
+                if stat.S_ISREG(st.st_mode) and now - st.st_mtime > _ledger.MARKER_MAX_AGE:
+                    os.unlink(os.path.join(d, n))
     except Exception:
         pass
 

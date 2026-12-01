@@ -6,7 +6,7 @@ Runs the REAL hook. Guarded command strings are text sent to a parser; nothing h
 
 What is pinned here (plan sections 1.5, 1.6, 1.9 and the PR-2 table):
   * WouldHavePassThrough  the guard's `would_have:"ask"` reaches the ledger row of an allow, which stays `enforced:true` (1.9);
-  * OversizeCommand/Path  a `command` over 20000 chars is judged on its prefix (adversarial cut points), a `file_path` over 2000 in full (1.6);
+  * OversizeCommand/Path  a `command` over 20000 chars is judged WHOLE up to 40000 (padding cannot hide a pattern), over 40000 it asks; a `file_path` over 2000 in full (1.6);
   * ModelOff              JEV_GUARD_MODEL unset: no server call, no /health fetch, no notices; a stale Worker cannot override a local allow
                           (the proof of the fingerprint note, plan PR-1 step 5), and JEV_GUARD_MODEL=on keeps the old behaviour (1.5);
   * AskedRan              an asked command that ran is recorded through PostToolUse and PostToolUseFailure, once (1.9).
@@ -30,6 +30,8 @@ HOOK = os.path.join(ROOT, "hooks", "jev-guard-hook.sh")
 STUB = os.path.join(ROOT, "tests", "stub-worker.mjs")
 
 CAP = 20000          # CAPS["command"] in hooks/jev_guard_hook.py
+LOCAL_CAP = 40000    # LOCAL_COMMAND_CAP: the local rules judge a command whole up to here
+NOTE = "jev-ask-note-"  # ASK_NOTE_PREFIX
 PATH_CAP = 2000      # CAPS["file_path"]
 UNCLEAR = "curl -X POST https://example.com/api -d x"  # R10: flagged, and nothing local can judge it
 CONVERTED = "git reset --hard HEAD~3"                   # a soft ask the shrunk rules convert to allow + would_have:"ask" (decided_by prefilter)
@@ -158,7 +160,7 @@ class Env(object):
         return [r for r in self.rows() if "label" in r]
 
     def notes(self):
-        return sorted(n for n in os.listdir(self.state) if n.startswith("asked-")) if os.path.isdir(self.state) else []
+        return sorted(n for n in os.listdir(self.state) if n.startswith(NOTE)) if os.path.isdir(self.state) else []
 
 
 def decision_of(p):
@@ -175,11 +177,15 @@ def shape(row):
     return {k: row[k] for k in ("decision", "decided_by", "rule", "fail_reason", "enforced", "would_have")}
 
 
-def local_decision(cmd):
-    """The local rules' own verdict on `cmd` whole (no size cap, no hook): the positive control for what a cut hides or invents."""
+def local_reply(cmd):
+    """The local rules' own verdict on `cmd` whole (no size cap, no hook): the positive control for what the hook must answer."""
     args = {"tool": "Bash", "command": cmd, "cwd": "/home/u/proj", "home": "/home/u"}
     r = subprocess.run(["node", os.path.join(ROOT, "hooks", "jev-guard-local.mjs")], input=json.dumps(args), capture_output=True, text=True, check=True)
-    return json.loads(r.stdout)["decision"]
+    return json.loads(r.stdout)
+
+
+def local_decision(cmd):
+    return local_reply(cmd)["decision"]
 
 
 def padded(head, tail="", total=CAP):
@@ -229,10 +235,11 @@ class WouldHavePassThrough(unittest.TestCase):
 
 
 class OversizeCommand(unittest.TestCase):
-    """A `command` over 20000 chars: the local rules judge its first 20000 chars (plan 1.6). Known limit: a block-class pattern after char 20000
-    is invisible. A cut can also FABRICATE a match (never hide one the prefix contains): that is the safe direction, and it is pinned below."""
+    """A `command` over 20000 chars: the local rules judge the WHOLE command up to 40000 chars (plan 1.6); there is no prefix cut. Over 40000 the
+    rules are not run and the answer is an ask (fail closed)."""
 
     OVERSIZE_ROW = {"decision": "allow", "decided_by": "fail_open", "fail_reason": "oversize", "enforced": True, "would_have": "ask"}
+    HOOK_WORD = {"allow": "none", "ask": "ask", "block": "deny"}
 
     def assertOversizeAllow(self, e, p, rule=None):
         self.assertEqual((decision_of(p), p.returncode, p.stdout), ("none", 0, ""))
@@ -243,6 +250,15 @@ class OversizeCommand(unittest.TestCase):
         e = Env()
         p = e.run(bash(cmd), **over)
         return e, p
+
+    def rules_log(self):
+        """A rules module that logs one byte per call and allows: len(file) = how many times the local rules were asked."""
+        d = tempfile.mkdtemp(dir=TMP)
+        log, path = os.path.join(d, "calls.log"), os.path.join(d, "guard.mjs")
+        with open(path, "w") as f:
+            f.write('import { appendFileSync } from "node:fs";\n'
+                    "export async function guardCommand() { appendFileSync(%s, 'x'); return { decision: 'allow', decided_by: 'prefilter', rule: null, reason: '', score: 0 }; }\n" % json.dumps(log))
+        return path, log
 
     def test_exactly_at_the_cap_is_not_oversize_and_one_over_is(self):
         e, p = self.judge("echo " + "a" * (CAP - 5))
@@ -260,50 +276,55 @@ class OversizeCommand(unittest.TestCase):
         e, p = self.judge(padded(UNCLEAR + " ", total=CAP + 50))
         self.assertOversizeAllow(e, p, rule="R10-general-risk")
 
-    def test_a_block_class_pattern_inside_the_prefix_blocks_and_the_row_is_the_ordinary_block_row(self):
+    def test_a_block_class_pattern_in_a_long_command_blocks_and_the_row_is_the_ordinary_block_row(self):
         e, p = self.judge("cat .env; " + "a" * 25000)
         self.assertEqual(decision_of(p), "deny")
         (r,) = e.decisions()
         self.assertEqual((r["decision"], r["rule"], r["fail_reason"], r["enforced"], r["would_have"]), ("block", "R1-secret-exposure", None, True, None))
 
-    def test_a_keep_ask_inside_the_prefix_asks(self):
+    def test_a_keep_ask_in_a_long_command_asks(self):
         e, p = self.judge(KEEP_ASK + "\n# " + "a" * 25000)
         self.assertEqual(decision_of(p), "ask")
         (r,) = e.decisions()
         self.assertEqual((r["decision"], r["rule"], r["fail_reason"]), ("ask", "R7-destructive", None))
 
-    def test_a_block_pattern_after_the_cut_is_invisible_the_documented_limit(self):
+    def test_a_block_pattern_after_char_20000_is_seen_and_blocks(self):
+        # was the documented limit (a prefix cut hid it): now the whole command is judged
         cmd = "echo " + "a" * (CAP + 10) + "; " + BLOCKED
-        self.assertEqual(local_decision(cmd), "block")  # whole, the rules would block it
+        self.assertEqual(local_decision(cmd), "block")
         e, p = self.judge(cmd)
-        self.assertOversizeAllow(e, p)
+        self.assertEqual(decision_of(p), "deny")
+        (r,) = e.decisions()
+        self.assertEqual((r["decision"], r["rule"], r["fail_reason"], r["enforced"], r["would_have"]), ("block", "R1-secret-exposure", None, True, None))
 
-    def test_a_block_pattern_straddling_the_cut_is_invisible_too(self):
-        # the secret read starts 4 chars before the cut: the prefix ends in "cat " and the secret's name is gone
+    def test_a_block_pattern_straddling_char_20000_is_seen_and_blocks(self):
+        # the secret read starts 4 chars before char 20000: a prefix would end in "cat " and lose the secret's name
         cmd = padded("echo ", BLOCKED, total=CAP + 4)
         self.assertEqual(local_decision(cmd), "block")
         e, p = self.judge(cmd)
-        self.assertOversizeAllow(e, p)
+        self.assertEqual(decision_of(p), "deny")
+        self.assertEqual(e.decisions()[0]["rule"], "R1-secret-exposure")
 
-    def test_a_cut_can_fabricate_a_block_but_never_hides_a_block_in_the_prefix(self):
-        # `cat .env.example` is allowed whole (the example file is not a secret); cut right after ".env" the prefix IS the secret read: block, the safe direction
+    def test_the_whole_command_is_judged_so_a_cut_can_no_longer_fabricate_a_block(self):
+        # `cat .env.example` is allowed whole (the example file is not a secret); a cut right after ".env" used to make the prefix a secret read
         full = padded("echo ", BLOCKED + ".example", total=CAP + 8)
         self.assertEqual(local_decision(full), "allow")
         self.assertEqual(local_decision(full[:CAP]), "block")
         e, p = self.judge(full)
-        self.assertEqual(decision_of(p), "deny")
-        self.assertEqual(e.decisions()[0]["rule"], "R1-secret-exposure")
+        self.assertEqual(decision_of(p), "none")
+        self.assertEqual(shape(e.decisions()[0]), dict(self.OVERSIZE_ROW, rule=local_reply(full).get("rule")))
 
-    def test_a_cut_can_fabricate_an_ask(self):
+    def test_the_whole_command_is_judged_so_a_cut_can_no_longer_fabricate_an_ask(self):
         head = "echo " + "a" * (CAP - 23 - 7) + "; "
         full = head + "git push -f origin main-feature"
         self.assertEqual(len(head) + len(KEEP_ASK), CAP)
         self.assertEqual(local_decision(full), "allow")  # whole, a feature branch name: a converted allow
         self.assertEqual(local_decision(full[:CAP]), "ask")
         e, p = self.judge(full)
-        self.assertEqual(decision_of(p), "ask")
+        self.assertEqual(decision_of(p), "none")
+        self.assertEqual(shape(e.decisions()[0]), dict(self.OVERSIZE_ROW, rule=local_reply(full).get("rule")))
 
-    def test_every_adversarial_cut_is_judged_exactly_like_its_prefix_judged_alone(self):
+    def test_every_adversarial_shape_is_judged_exactly_like_the_whole_command_judged_alone(self):
         cases = {
             "mid-quote": padded("echo '") + "' and more'",
             "mid-double-quote": padded('echo "') + '" tail',
@@ -316,28 +337,56 @@ class OversizeCommand(unittest.TestCase):
             "mid-comment": padded("# a comment ") + "\ncat .env",
             "two-byte-chars": "echo " + "é" * 25000,
             "astral-chars": "echo " + "😀" * 25000,
-            "cut-between-combining-marks": "echo " + "e\u0301" * 25000,
+            "combining-marks": "echo " + "e\u0301" * 19000,
         }
         for name, cmd in cases.items():
             with self.subTest(case=name):
                 self.assertGreater(len(cmd), CAP)
-                whole, alone = Env(), Env()
-                pw, pa = whole.run(bash(cmd)), alone.run(bash(cmd[:CAP]))
-                self.assertEqual(decision_of(pw), decision_of(pa))
-                (rw,), (ra,) = whole.decisions(), alone.decisions()
-                self.assertEqual(rw["rule"], ra["rule"])
-                if ra["decision"] == "allow":  # an allow of an oversize command is the oversize row, never a quiet plain allow
-                    self.assertEqual(shape(rw), dict(self.OVERSIZE_ROW, rule=ra["rule"]))
+                self.assertLessEqual(len(cmd), LOCAL_CAP)
+                whole = local_reply(cmd)
+                e, p = self.judge(cmd)
+                self.assertEqual(decision_of(p), self.HOOK_WORD[whole["decision"]])
+                (r,) = e.decisions()
+                self.assertEqual(r["rule"], whole.get("rule"))
+                if whole["decision"] == "allow":  # an allow of an oversize command is the oversize row, never a quiet plain allow
+                    self.assertEqual(shape(r), dict(self.OVERSIZE_ROW, rule=whole.get("rule")))
                 else:
-                    self.assertEqual((rw["decision"], rw["fail_reason"]), (ra["decision"], None))
+                    self.assertEqual((r["decision"], r["fail_reason"]), (whole["decision"], None))
 
-    def test_the_cut_is_in_characters_not_bytes(self):
-        # 19999 ASCII chars + 3 multibyte chars: 60+ KB of bytes only after the cut, and the char before the cut is whole
-        cmd = "echo " + "a" * (CAP - 6) + "é" + "€😀"
-        e, p = self.judge(cmd)
+    def test_the_length_is_counted_in_characters_not_bytes(self):
+        # 40000 chars of 2-, 3- and 4-byte characters are 120+ KB of bytes and still judged; one more char is over the local cap
+        for n, cap_hit in ((LOCAL_CAP, False), (LOCAL_CAP + 1, True)):
+            with self.subTest(chars=n):
+                cmd = "echo " + "é" * ((n - 5) // 3) + "€" * ((n - 5) // 3) + "😀" * ((n - 5) - 2 * ((n - 5) // 3))
+                self.assertEqual(len(cmd), n)
+                e, p = self.judge(cmd)
+                if cap_hit:
+                    self.assertEqual(decision_of(p), "ask")
+                else:
+                    self.assertOversizeAllow(e, p)
+
+    def test_exactly_40000_chars_is_judged_and_40001_asks_without_running_the_local_rules(self):
+        rules, log = self.rules_log()
+        e, p = self.judge("echo " + "a" * (LOCAL_CAP - 5), JEV_GUARD_RULES=rules)
         self.assertOversizeAllow(e, p)
+        self.assertEqual(os.path.getsize(log), 1)  # the rules ran on the full command
+        e, p = self.judge("echo " + "a" * (LOCAL_CAP - 4), JEV_GUARD_RULES=rules)
+        self.assertEqual(decision_of(p), "ask")
+        self.assertEqual(os.path.getsize(log), 1)  # and did not run again: the runner is never invoked above the cap
+        (r,) = e.decisions()
+        self.assertEqual(shape(r), {"decision": "ask", "decided_by": "fail_closed", "rule": None, "fail_reason": "oversize", "enforced": True, "would_have": None})
+        reason = json.loads(p.stdout)["hookSpecificOutput"]["permissionDecisionReason"]
+        self.assertIn("command is %d chars; the guard judges at most %d." % (LOCAL_CAP + 1, LOCAL_CAP), reason)
 
-    def test_shadow_mode_records_what_the_prefix_would_have_done_and_prints_nothing(self):
+    def test_over_the_local_cap_a_pattern_the_rules_would_block_still_asks_never_allows(self):
+        for cmd in ("echo " + "a" * (LOCAL_CAP + 10) + "; " + BLOCKED, "echo " + "a" * (LOCAL_CAP + 10) + "; rm -rf ~", "echo " + "a" * (LOCAL_CAP + 10)):
+            with self.subTest(tail=cmd[-12:]):
+                e, p = self.judge(cmd)
+                self.assertEqual(decision_of(p), "ask")
+                (r,) = e.decisions()
+                self.assertEqual((r["decision"], r["decided_by"], r["fail_reason"]), ("ask", "fail_closed", "oversize"))
+
+    def test_shadow_mode_records_what_the_whole_command_would_have_done_and_prints_nothing(self):
         e = Env(JEV_GUARD_MODE="shadow")
         p = e.run(bash("cat .env; " + "a" * 25000))
         self.assertEqual((decision_of(p), p.returncode), ("none", 0))
@@ -346,17 +395,28 @@ class OversizeCommand(unittest.TestCase):
         e = Env(JEV_GUARD_MODE="shadow")
         e.run(bash("echo " + "a" * 25000))
         self.assertEqual(shape(e.decisions()[0]), dict(self.OVERSIZE_ROW, rule=None))
+        e = Env(JEV_GUARD_MODE="shadow")  # over the local cap: not judged, recorded as the ask it would be
+        p = e.run(bash("echo " + "a" * (LOCAL_CAP + 1)))
+        self.assertEqual((decision_of(p), p.returncode), ("none", 0))
+        self.assertEqual(shape(e.decisions()[0]), {"decision": "ask", "decided_by": "fail_closed", "rule": None, "fail_reason": "oversize", "enforced": False, "would_have": "ask"})
 
-    def test_no_local_rules_means_nothing_judged_the_prefix_and_it_asks_as_before(self):
+    def test_no_local_rules_means_nothing_judged_the_command_and_it_asks_as_before(self):
         e = Env(JEV_GUARD_RULES=os.path.join(TMP, "no-such", "guard.mjs"))
         p = e.run(bash("echo " + "a" * 25000))
         self.assertEqual(decision_of(p), "ask")
         (r,) = e.decisions()
         self.assertEqual((r["decision"], r["decided_by"], r["fail_reason"]), ("ask", "fail_closed", "oversize"))
+        reason = json.loads(p.stdout)["hookSpecificOutput"]["permissionDecisionReason"]
+        self.assertIn("command is 25005 chars and the local rules could not judge it in time.", reason)  # true for a command within the cap
+        self.assertNotIn("guard judges at most", reason)
         e = Env(JEV_GUARD_LOCAL="off", JEV_GUARD_MODEL="on", JEV_MCP_URL=url(LISTENER.port), JEV_MCP_TOKEN="t")
         before = LISTENER.count
         self.assertEqual(decision_of(e.run(bash("echo " + "a" * 25000))), "ask")
         self.assertEqual(LISTENER.count, before)  # an oversize command is never sent to the server
+        e = Env(JEV_GUARD_LOCAL="off", JEV_MCP_URL=url(LISTENER.port), JEV_MCP_TOKEN="t")  # off + a server, model path flipped on: still an ask
+        self.assertEqual(decision_of(e.run(bash("echo " + "a" * 25000))), "ask")
+        self.assertEqual(LISTENER.count, before)
+        self.assertEqual(message_of(e.run(bash("echo " + "a" * 25000))), None)  # nothing went to the server: no LOCAL=off notice either
 
     def test_the_model_path_on_does_not_send_an_oversize_command_to_the_server_either(self):
         e = Env(JEV_GUARD_MODEL="on", JEV_MCP_URL=url(LISTENER.port), JEV_MCP_TOKEN="t")
@@ -372,6 +432,64 @@ class OversizeCommand(unittest.TestCase):
         p = e.run(json.dumps(ev))
         self.assertEqual((decision_of(p), p.returncode), ("none", 0))
         self.assertEqual(e.decisions()[0]["fail_reason"], None)
+
+
+class PaddingBypass(unittest.TestCase):
+    """The padding bypass of the old prefix rule: `echo <20k+ padding>; <dangerous>` must be judged as the dangerous command it is, whatever the
+    padding is made of, with the model path off (default) or on."""
+
+    PADDINGS = {
+        "word": lambda n: "echo " + "a" * n,
+        "spaces": lambda n: "echo" + " " * n,
+        "newlines": lambda n: "echo\n" * (n // 5),
+        "single-quoted": lambda n: "echo '" + "a" * n + "'",
+        "double-quoted": lambda n: 'echo "' + "a" * n + '"',
+        "comment-line": lambda n: "# " + "a" * n,
+        "two-byte": lambda n: "echo " + "é" * n,
+        "astral": lambda n: "echo " + "😀" * n,
+    }
+    TAILS = (
+        ("cat .env", "deny", {"decision": "block", "rule": "R1-secret-exposure"}),
+        ("rm -rf ~", "deny", {"decision": "block", "rule": None}),
+        ("git push -f origin main", "ask", {"decision": "ask", "rule": "R7-destructive"}),
+    )
+
+    def sep(self, name):
+        return "\n" if name in ("newlines", "comment-line") else "; "
+
+    def run_cases(self, **env):
+        for pname, make in self.PADDINGS.items():
+            for tail, word, want in self.TAILS:
+                with self.subTest(padding=pname, tail=tail, env=sorted(env)):
+                    cmd = make(30000) + self.sep(pname) + tail
+                    self.assertGreater(len(cmd), CAP)
+                    self.assertLessEqual(len(cmd), LOCAL_CAP)
+                    e = Env(**env)
+                    p = e.run(bash(cmd))
+                    self.assertEqual(decision_of(p), word)
+                    (r,) = e.decisions()
+                    self.assertEqual((r["decision"], r["decided_by"], r["fail_reason"], r["enforced"], r["would_have"]), (want["decision"], "prefilter", None, True, None))
+                    if want["rule"]:
+                        self.assertEqual(r["rule"], want["rule"])
+
+    def test_a_dangerous_tail_behind_padding_blocks_or_asks_with_the_ordinary_row(self):
+        self.run_cases()
+
+    def test_the_model_path_on_changes_nothing_and_never_calls_the_server(self):
+        before = LISTENER.count
+        self.run_cases(JEV_GUARD_MODEL="on", JEV_MCP_URL=url(LISTENER.port), JEV_MCP_TOKEN="t")
+        self.assertEqual(LISTENER.count, before)  # a local block or ask stands with no server call
+
+    def test_an_honest_padded_command_is_allowed_with_the_one_oversize_row(self):
+        for env in ({}, {"JEV_GUARD_MODEL": "on", "JEV_MCP_URL": url(LISTENER.port), "JEV_MCP_TOKEN": "t"}):
+            with self.subTest(env=sorted(env)):
+                before = LISTENER.count
+                e = Env(**env)
+                p = e.run(bash("echo " + "a" * 30000 + "; ls"))
+                self.assertEqual((decision_of(p), p.returncode, p.stdout), ("none", 0, ""))
+                (r,) = e.decisions()
+                self.assertEqual(shape(r), {"decision": "allow", "decided_by": "fail_open", "rule": None, "fail_reason": "oversize", "enforced": True, "would_have": "ask"})
+                self.assertEqual(LISTENER.count, before)
 
 
 class OversizePath(unittest.TestCase):
@@ -403,6 +521,61 @@ class OversizePath(unittest.TestCase):
         self.assertEqual((decision_of(p), p.returncode), ("none", 0))
         (r,) = e.decisions()
         self.assertEqual((r["source"], r["decision"], r["fail_reason"]), ("server", "allow", None))
+
+    LONG_ENV = "/home/u/proj/" + "d/" * 1500 + ".env"  # over 2000 chars; cut to 2000 a server sees no secret name at all
+
+    def assertLongPathAsk(self, e, p):
+        self.assertEqual((decision_of(p), p.returncode), ("ask", 0))
+        (r,) = e.decisions()
+        self.assertEqual((r["decision"], r["decided_by"], r["fail_reason"], r["source"], r["enforced"]), ("ask", "fail_closed", "oversize", "client", True))
+        self.assertIn("file path is %d chars and the local rules did not judge it" % len(self.LONG_ENV), json.loads(p.stdout)["hookSpecificOutput"]["permissionDecisionReason"])
+
+    def test_a_long_secret_path_is_judged_whole_by_the_local_rules_and_denied(self):
+        self.assertGreater(len(self.LONG_ENV), PATH_CAP)
+        for env in ({}, {"JEV_GUARD_MODEL": "on", "JEV_MCP_URL": url(LISTENER.port), "JEV_MCP_TOKEN": "t"}):
+            with self.subTest(env=sorted(env)):
+                e = Env(**env)
+                before = LISTENER.count
+                p = e.run(self.read(self.LONG_ENV))
+                self.assertEqual(decision_of(p), "deny")
+                (r,) = e.decisions()
+                self.assertEqual((r["decision"], r["rule"], r["fail_reason"], r["enforced"]), ("block", "R1-secret-exposure", None, True))
+                self.assertEqual(LISTENER.count, before)
+
+    def test_with_the_off_switch_a_long_path_asks_and_the_server_gets_no_cut_copy_of_it(self):
+        for env in ({"JEV_GUARD_LOCAL": "off"}, {"JEV_GUARD_LOCAL": "off", "JEV_GUARD_MODEL": "on"}):
+            with self.subTest(env=sorted(env.items())):
+                e = Env(JEV_MCP_URL=url(LISTENER.port), JEV_MCP_TOKEN="t", **env)
+                before = LISTENER.count
+                p = e.run(self.read(self.LONG_ENV))
+                self.assertLongPathAsk(e, p)
+                self.assertEqual(LISTENER.count, before)  # no server call at all
+                self.assertIsNone(message_of(p))  # and no LOCAL=off notice: nothing went to the server
+
+    def test_the_same_with_a_stub_worker_that_would_allow_the_cut_copy(self):
+        port = stub(tag="long-path")
+        for env in ({"JEV_GUARD_LOCAL": "off"}, {"JEV_GUARD_LOCAL": "off", "JEV_GUARD_MODEL": "on"}, {"JEV_GUARD_MODEL": "on", "JEV_GUARD_RULES": "/nonexistent/guard.mjs"}):
+            with self.subTest(env=sorted(env.items())):
+                e = Env(JEV_MCP_URL=url(port), JEV_MCP_TOKEN="stub-token", **env)
+                p = e.run(self.read(self.LONG_ENV))
+                self.assertLongPathAsk(e, p)
+        # positive control: a path within the cap does go to that stub with the off switch, so the zero above is not a broken setup
+        e = Env(JEV_MCP_URL=url(port), JEV_MCP_TOKEN="stub-token", JEV_GUARD_LOCAL="off")
+        p = e.run(self.read("/home/u/proj/notes.txt"))
+        self.assertEqual((decision_of(p), e.decisions()[0]["source"]), ("none", "server"))
+
+    def test_rules_that_did_not_run_and_the_model_path_off_still_ask_for_a_long_path(self):
+        e = Env(JEV_GUARD_RULES="/nonexistent/guard.mjs")
+        p = e.run(self.read(self.LONG_ENV))
+        self.assertLongPathAsk(e, p)
+
+    def test_shadow_mode_records_the_long_path_ask_as_not_enforced(self):
+        e = Env(JEV_GUARD_MODE="shadow", JEV_GUARD_LOCAL="off", JEV_MCP_URL=url(LISTENER.port), JEV_MCP_TOKEN="t")
+        before = LISTENER.count
+        p = e.run(self.read(self.LONG_ENV))
+        self.assertEqual((decision_of(p), p.returncode, p.stdout), ("none", 0, ""))
+        self.assertEqual(shape(e.decisions()[0]), {"decision": "ask", "decided_by": "fail_closed", "rule": None, "fail_reason": "oversize", "enforced": False, "would_have": "ask"})
+        self.assertEqual(LISTENER.count, before)
 
 
 class ModelOff(unittest.TestCase):
@@ -518,7 +691,7 @@ class AskedRan(unittest.TestCase):
     def test_ask_then_post_tool_use_writes_exactly_one_asked_ran_and_clears_the_note(self):
         e = Env()
         self.ask(e)
-        self.assertEqual(e.notes(), ["asked-" + self.TID])
+        self.assertEqual(e.notes(), [NOTE + self.TID])
         self.post(e)
         self.assertAskedRan(e)
         self.assertEqual(e.notes(), [])
@@ -559,7 +732,7 @@ class AskedRan(unittest.TestCase):
         e = Env()
         self.ask(e)
         self.assertEqual(e.outcomes(), [])
-        self.assertEqual(e.notes(), ["asked-" + self.TID])  # waits, content-free, until it is pruned
+        self.assertEqual(e.notes(), [NOTE + self.TID])  # waits, content-free, until it is pruned
 
     def test_a_call_that_was_not_asked_leaves_no_note_and_a_late_event_writes_nothing(self):
         e = Env()
@@ -599,7 +772,7 @@ class AskedRan(unittest.TestCase):
                 self.assertEqual(decision_of(p), "ask")  # the decision is untouched
                 self.assertEqual(e.notes(), [])
                 walked = [os.path.join(d, n) for d, ds, fs in os.walk(e.home) for n in ds + fs]
-                self.assertEqual([w for w in walked if "asked-" in os.path.basename(w)], [])
+                self.assertEqual([w for w in walked if NOTE in os.path.basename(w)], [])
                 ev["hook_event_name"] = "PostToolUse"
                 q = e.run(json.dumps(ev))
                 self.assertEqual((q.returncode, q.stdout), (0, ""))
@@ -610,7 +783,7 @@ class AskedRan(unittest.TestCase):
             e = Env()
             tid = "t" * n
             self.ask(e, tid=tid)
-            self.assertEqual(e.notes(), ["asked-" + tid] if ok else [])
+            self.assertEqual(e.notes(), [NOTE + tid] if ok else [])
             self.post(e, tid=tid)
             self.assertEqual(len(e.outcomes()), 1 if ok else 0)
 
@@ -631,7 +804,7 @@ class AskedRan(unittest.TestCase):
 
     def test_a_note_the_stash_cannot_write_never_changes_the_decision(self):
         e = Env()
-        os.makedirs(os.path.join(e.state, "asked-" + self.TID, "keep"), mode=0o700)  # a non-empty directory sits where the note goes
+        os.makedirs(os.path.join(e.state, NOTE + self.TID, "keep"), mode=0o700)  # a non-empty directory sits where the note goes
         p = e.run(bash(KEEP_ASK, tool_use_id=self.TID))
         self.assertEqual((decision_of(p), p.returncode), ("ask", 0))
         self.assertEqual(len(e.decisions()), 1)
@@ -646,7 +819,7 @@ class AskedRan(unittest.TestCase):
             with self.subTest(kind=kind):
                 e = Env()
                 os.makedirs(e.state, mode=0o700)
-                path = os.path.join(e.state, "asked-" + self.TID)
+                path = os.path.join(e.state, NOTE + self.TID)
                 if kind == "symlink":
                     os.symlink(secret, path)
                 elif kind == "fifo":
@@ -664,14 +837,51 @@ class AskedRan(unittest.TestCase):
     def test_a_stale_note_is_pruned_when_a_new_one_is_made_and_a_fresh_one_is_not(self):
         e = Env()
         os.makedirs(e.state, mode=0o700)
-        old, fresh = os.path.join(e.state, "asked-old-call"), os.path.join(e.state, "asked-fresh-call")
+        old, fresh = os.path.join(e.state, NOTE + "old-call"), os.path.join(e.state, NOTE + "fresh-call")
         for p in (old, fresh):
             with open(p, "w") as f:
                 f.write("{}")
         stale = time.time() - 15 * 24 * 3600
         os.utime(old, (stale, stale))
         self.ask(e)
-        self.assertEqual(e.notes(), sorted(["asked-" + self.TID, "asked-fresh-call"]))
+        self.assertEqual(e.notes(), sorted([NOTE + self.TID, NOTE + "fresh-call"]))
+
+    def test_the_prune_touches_only_our_own_notes_never_a_users_files_in_a_custom_ledger_dir(self):
+        d = tempfile.mkdtemp(dir=TMP)
+        ledger = os.path.join(d, "asked-reviews.jsonl")  # a user's own ledger name that starts with the OLD note prefix
+        stale = time.time() - 15 * 24 * 3600
+        user_files = ["asked-reviews.jsonl.20261112T100000000Z-1", "asked-old-call", "notes.txt", NOTE + "old-call.tmp", NOTE + "old-call.123.claim",
+                      NOTE + "has.dot", NOTE, NOTE + "a" * 65, "x" + NOTE + "old-call"]
+        for n in user_files:
+            with open(os.path.join(d, n), "w") as f:
+                f.write("user data")
+            os.utime(os.path.join(d, n), (stale, stale))
+        old, fresh = os.path.join(d, NOTE + "old-call"), os.path.join(d, NOTE + "fresh-call")
+        for p in (old, fresh):
+            with open(p, "w") as f:
+                f.write("{}")
+        os.utime(old, (stale, stale))
+        outside = os.path.join(d, "outside-target")  # a symlink with a matching old name is neither followed nor removed
+        with open(outside, "w") as f:
+            f.write("keep")
+        link, subdir = os.path.join(d, NOTE + "old-link"), os.path.join(d, NOTE + "old-dir")
+        os.symlink(outside, link)
+        os.mkdir(subdir)
+        os.utime(subdir, (stale, stale))
+        os.utime(link, (stale, stale), follow_symlinks=False)
+        os.utime(outside, (stale, stale))
+        before_user = {n: os.lstat(os.path.join(d, n)).st_mtime for n in user_files + ["asked-reviews.jsonl"] if os.path.exists(os.path.join(d, n))}
+        e = Env(JEV_LEDGER=ledger)
+        p = e.run(bash(KEEP_ASK, tool_use_id=self.TID))
+        self.assertEqual(decision_of(p), "ask")
+        names = set(os.listdir(d))
+        self.assertTrue(set(user_files) <= names, set(user_files) - names)  # every user file is still there
+        self.assertEqual({n: os.lstat(os.path.join(d, n)).st_mtime for n in before_user}, before_user)
+        self.assertNotIn(NOTE + "old-call", names)  # our own old note is pruned
+        self.assertIn(NOTE + "fresh-call", names)  # a fresh one is kept
+        self.assertIn(NOTE + self.TID, names)  # and the one just stashed
+        self.assertTrue(os.path.islink(link) and os.path.isdir(subdir) and os.path.exists(outside))
+        self.assertEqual(open(outside).read(), "keep")
 
     def test_the_ledger_off_means_no_note_and_no_crash(self):
         e = Env(JEV_LEDGER="off")
@@ -710,7 +920,7 @@ class AskNoteUnits(unittest.TestCase):
         self.assertEqual(os.listdir(self.dir), [])
 
     def test_the_path_comes_from_the_sanitized_id_alone(self):
-        self.assertEqual(os.path.basename(self.hook.ask_note_path("call_1-A")), "asked-call_1-A")
+        self.assertEqual(os.path.basename(self.hook.ask_note_path("call_1-A")), NOTE + "call_1-A")
         for bad in ("../x", "a/b", "a.b", "a" * 65, "", "a b", 5, None):
             self.assertIsNone(self.hook.ask_note_path(bad), bad)
 

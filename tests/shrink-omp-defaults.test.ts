@@ -243,8 +243,8 @@ test("model off, the local rules did not run, a server configured: allowed with 
   expect(rows().map(pick)).toEqual([["allow", "fail_open", null, "local_rules_unavailable", true, null], ["allow", "fail_open", null, "local_rules_unavailable", true, null]]);
 });
 
-test("model off, JEV_GUARD_LOCAL=off (nothing judges): allowed, plain client_config row, no notice, ZERO requests", async () => {
-  env({ JEV_GUARD_LOCAL: "off" });
+test("model off, JEV_GUARD_LOCAL=off and NO server (nothing judges): allowed, plain client_config row, no notice, ZERO requests (with a server it is the model path: tests/shrink-omp-localoff.test.ts)", async () => {
+  env({ JEV_GUARD_LOCAL: "off", JEV_MCP_URL: undefined, JEV_MCP_TOKEN: undefined });
   expect(await hook().call(bash("cat .env"))).toBeUndefined();
   expect(reqs).toEqual([]);
   expect(notes).toEqual([]);

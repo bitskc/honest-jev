@@ -171,24 +171,126 @@ test("no UI: the ask blocks with the usual needs-approval text", async () => {
   expect(rows().find((r) => r.label === "no_ui")?.decision_id).toBe(policyRows()[0].decision_id);
 });
 
-test("JEV_GUARD_MODEL unset: the policy path is unaffected (one kit_decide call, the ask stands); the guard makes no kit_guard_command call", async () => {
+const RULES = join(import.meta.dir, "..", "server", "src", "kit", "guard.mjs"); // the real local rules, for the tests that switch them on
+test("JEV_GUARD_MODEL unset (local rules on): the policy path is unaffected (one kit_decide call, the ask stands); the guard makes no kit_guard_command call", async () => {
   delete process.env.JEV_GUARD_MODEL;
+  delete process.env.JEV_GUARD_LOCAL; // JEV_GUARD_LOCAL=off with a server configured IS the model path (tests/shrink-omp-localoff.test.ts)
+  process.env.JEV_GUARD_RULES = RULES;
   try {
     const v = await run(bash(MERGE), ctx(false));
     expect(v.block).toBe(true);
     expect(v.reason.split("\n")[0]).toBe("Jev policy · declined");
     expect(decides().length).toBe(1);
     expect(calls.filter((c) => c.name === "kit_guard_command").length).toBe(0);
-  } finally { process.env.JEV_GUARD_MODEL = "on"; }
+  } finally { process.env.JEV_GUARD_MODEL = "on"; process.env.JEV_GUARD_LOCAL = "off"; delete process.env.JEV_GUARD_RULES; }
 });
 
-test("no UI with JEV_GUARD_ASK_NO_UI=allow (the default): the policy ask lets the command through and the outcome is no_ui_allowed", async () => {
+// ---- no UI: a policy ask always blocks (P2-4); only the guard's own asks take JEV_GUARD_ASK_NO_UI --------------------
+test("no UI: a policy ask always blocks with outcome no_ui, whatever JEV_GUARD_ASK_NO_UI says (default, allow, block, junk)", async () => {
+  for (const v of [undefined, "allow", "block", "nonsense"]) {
+    if (v === undefined) delete process.env.JEV_GUARD_ASK_NO_UI; else process.env.JEV_GUARD_ASK_NO_UI = v;
+    try {
+      rmSync(LEDGER, { force: true }); calls = [];
+      const out = await run(bash(MERGE), ctx());
+      expect(out?.block).toBe(true);
+      expect(out.reason.split("\n")[0]).toBe("Jev policy · needs approval");
+      const labels = rows().filter((r) => r.label);
+      expect(labels.map((r) => [r.label, r.decision_id])).toEqual([["no_ui", policyRows()[0].decision_id]]);
+    } finally { process.env.JEV_GUARD_ASK_NO_UI = "block"; }
+  }
+});
+
+test("no UI: guard ask + policy ask (joined) blocks, outcome no_ui on BOTH rows, even with JEV_GUARD_ASK_NO_UI=allow", async () => {
+  guardReply = { decision: "ask", rule: "R9", reason: "guard wants a look", decided_by: "jev" };
+  for (const v of [undefined, "allow", "block"]) {
+    if (v === undefined) delete process.env.JEV_GUARD_ASK_NO_UI; else process.env.JEV_GUARD_ASK_NO_UI = v;
+    try {
+      rmSync(LEDGER, { force: true }); calls = [];
+      const out = await run(bash(MERGE), ctx());
+      expect(out?.block).toBe(true);
+      expect(out.reason.split("\n")[0]).toBe("Jev guard · R9 · needs approval");
+      expect(out.reason).toContain("Jev policy [pr-merge-gate/R1-unreviewed-merge]");
+      const labels = rows().filter((r) => r.label);
+      expect(labels.map((r) => r.label)).toEqual(["no_ui", "no_ui"]);
+      expect(labels.map((r) => r.decision_id).sort()).toEqual([guardRows()[0].decision_id, policyRows()[0].decision_id].sort());
+    } finally { process.env.JEV_GUARD_ASK_NO_UI = "block"; }
+  }
+});
+
+test("no UI: a guard-only ask (no policy) is allowed with no_ui_allowed by default, blocked with no_ui under =block", async () => {
+  process.env.JEV_POLICY_USER = LAYERS.none; // no policy so only the guard speaks
+  guardReply = { decision: "ask", rule: "R9", reason: "guard wants a look", decided_by: "jev" };
+  try {
+    delete process.env.JEV_GUARD_ASK_NO_UI;
+    expect(await run(bash(MERGE), ctx())).toBeUndefined();
+    expect(rows().filter((r) => r.label).map((r) => [r.label, r.decision_id])).toEqual([["no_ui_allowed", guardRows()[0].decision_id]]);
+    rmSync(LEDGER, { force: true });
+    process.env.JEV_GUARD_ASK_NO_UI = "block";
+    expect((await run(bash(MERGE), ctx()))?.block).toBe(true);
+    expect(rows().filter((r) => r.label).map((r) => [r.label, r.decision_id])).toEqual([["no_ui", guardRows()[0].decision_id]]);
+  } finally { process.env.JEV_GUARD_ASK_NO_UI = "block"; }
+});
+
+test("with a UI all of them still prompt (policy alone, joined, guard alone) whatever JEV_GUARD_ASK_NO_UI says", async () => {
   delete process.env.JEV_GUARD_ASK_NO_UI;
   try {
-    expect(await run(bash(MERGE), ctx())).toBeUndefined();
-    expect(rows().find((r) => r.label === "no_ui_allowed")?.decision_id).toBe(policyRows()[0].decision_id);
-    expect(rows().some((r) => r.label === "no_ui")).toBe(false);
+    expect(await run(bash(MERGE), ctx(true))).toBeUndefined(); // policy alone
+    guardReply = { decision: "ask", rule: "R9", reason: "guard wants a look", decided_by: "jev" };
+    expect(await run(bash(MERGE), ctx(true))).toBeUndefined(); // joined
+    process.env.JEV_POLICY_USER = LAYERS.none;
+    expect(await run(bash(MERGE), ctx(true))).toBeUndefined(); // guard alone
+    expect(confirms.length).toBe(3);
+    expect((await run(bash(MERGE), ctx(false)))?.block).toBe(true); // a decline blocks
+    expect(rows().some((r) => r.label === "no_ui" || r.label === "no_ui_allowed")).toBe(false);
   } finally { process.env.JEV_GUARD_ASK_NO_UI = "block"; }
+});
+
+// ---- the policy gate sees the FULL command, whatever the guard's caps are (P2-1) -----------------------------------
+// Over 20,000 chars the plan helper matches the trigger by its whitespace scan and cannot name the PR, so the class answers with its own
+// fail-closed ask and no kit_decide call is made: the row `kit_decide / ask_user / fail_closed / client_input` IS the proof that the trigger
+// (which sits past char 20000) fired. On the old prefix the policy gate never triggered at all (control below: no row).
+const FIRED = ["kit_decide", "ask_user", "fail_closed", "client_input"];
+const pickPolicy = (r: Record<string, unknown>) => [r.tool, r.decision, r.decided_by, r.fail_reason];
+test("a trigger that matches only after char 20000 fires: the policy gate gets the whole command (guard asks on the size, joined prompt)", async () => {
+  const cmd = `echo ${"a".repeat(25000)}; ${MERGE}`;
+  expect(cmd.indexOf("gh pr merge")).toBeGreaterThan(20000);
+  expect(await run(bash(cmd), ctx(true))).toBeUndefined();
+  expect(policyRows().map(pickPolicy)).toEqual([FIRED]);
+  expect(confirms.length).toBe(1);
+  expect(confirms[0].message).toContain("Jev policy [pr-merge-gate/default]");
+  expect(confirms[0].message).toContain("command is"); // the guard's own size ask, joined with the policy's
+  expect(calls.filter((c) => c.name === "kit_guard_command").length).toBe(0); // an oversize command is never sent to the guard server
+  // control: the same 25,000 chars without the merge never trigger the gate
+  rmSync(LEDGER, { force: true }); confirms = [];
+  await run(bash(`echo ${"a".repeat(25000)}; gh pr view 12`), ctx(true));
+  expect(policyRows()).toEqual([]);
+});
+
+test("same with the local rules on: guard allows the 25,000-char command (oversize row), the policy still asks on the trigger past char 20000", async () => {
+  delete process.env.JEV_GUARD_MODEL; delete process.env.JEV_GUARD_LOCAL; process.env.JEV_GUARD_RULES = RULES;
+  try {
+    const cmd = `echo ${"a".repeat(25000)}; ${MERGE}`;
+    const v = await run(bash(cmd), ctx(false));
+    expect(v?.block).toBe(true);
+    expect(v.reason.split("\n")[0]).toBe("Jev policy · declined");
+    expect(policyRows().map(pickPolicy)).toEqual([FIRED]);
+    expect(guardRows().map((r) => [r.decision, r.fail_reason])).toEqual([["allow", "oversize"]]);
+  } finally { process.env.JEV_GUARD_MODEL = "on"; process.env.JEV_GUARD_LOCAL = "off"; delete process.env.JEV_GUARD_RULES; }
+});
+
+test("over the 40,000-char local cap the guard asks fail closed and the policy still sees the full text: joined ask, no UI blocks on both rows", async () => {
+  delete process.env.JEV_GUARD_MODEL; delete process.env.JEV_GUARD_LOCAL; process.env.JEV_GUARD_RULES = RULES;
+  try {
+    const cmd = `echo ${"a".repeat(45000)}; ${MERGE}`;
+    const out = await run(bash(cmd), ctx());
+    expect(out?.block).toBe(true);
+    expect(policyRows().map(pickPolicy)).toEqual([FIRED]);
+    expect(guardRows().map((r) => [r.decision, r.decided_by, r.fail_reason])).toEqual([["ask", "fail_closed", "oversize"]]);
+    expect(rows().filter((r) => r.label).map((r) => r.label)).toEqual(["no_ui", "no_ui"]);
+    expect(await run(bash(cmd), ctx(true))).toBeUndefined(); // with a UI, one prompt that names both
+    expect(confirms[0].message).toContain("command is");
+    expect(confirms[0].message).toContain("Jev policy [pr-merge-gate/default]");
+  } finally { process.env.JEV_GUARD_MODEL = "on"; process.env.JEV_GUARD_LOCAL = "off"; delete process.env.JEV_GUARD_RULES; }
 });
 
 test("guard ask with suggestion: confirm shows Safer: route; decline tells the agent not to retry the same command", async () => {
