@@ -266,6 +266,91 @@ for sw in 'JEV_GUARD_MODEL=on' 'JEV_GUARD_ASK_NO_UI=block' 'install.sh --wire --
 done
 ok "$(grep -c 'JEV_GUARD_MODEL' "$root/docs/INSTALL-AGENT.md" | awk '{print ($1 > 3) ? "many" : "few"}')" many "INSTALL-AGENT: documents JEV_GUARD_MODEL"
 ok "$(grep -c 'These are allows, not asks' "$root/skills/jev-command-guard/SKILL.md")" 1 "jev-command-guard skill: converted and flagged rows are called allows, not asks"
+# the numbers and defaults the docs state are checked against each other and against the code (PR #131 review: a doc number or a default could change unnoticed)
+ok "$(python3 - "$root/README.md" <<'PY'
+import re, sys
+t = open(sys.argv[1]).read()
+m = re.search(r"\*\*Measured on real use\.\*\*(.*?)\n\n", t, re.S); p = m.group(1)
+n = lambda s: int(s.replace(",", ""))
+total = n(re.search(r"Replay of ([\d,]+) Bash", p).group(1))
+allow, would, asks, blocks = [n(x) for x in re.search(r"([\d,]+) plain allows .*?, ([\d,]+) allowed and logged .*?, ([\d,]+) asks .*?and ([\d,]+) blocks", p).groups()]
+per = lambda x: "%.2f" % (100.0 * x / total)
+bad = []
+if allow + would + asks + blocks != total: bad.append("outcomes sum to %d, not %d" % (allow + would + asks + blocks, total))
+for label, x in (("plain allows", allow), ("allowed and logged", would), ("asks", asks), ("blocks", blocks)):
+    if not re.search(r"%s[^()]*\(%s( per 100)?\)" % (re.escape(format(x, ",")), re.escape(per(x))), p): bad.append("per-100 figure of %s is not %s" % (label, per(x)))
+r7, cap, over, ie = [n(x) for x in re.search(r"asks are ([\d,]+) irreversible-class commands .*?, ([\d,]+) past the substitution/nesting cap, ([\d,]+) over 20,000 characters and ([\d,]+) internal error", p).groups()]
+if r7 + cap + over + ie != asks: bad.append("ask breakdown sums to %d, not %d" % (r7 + cap + over + ie, asks))
+cap2, over2, al, alw = [n(x) for x in re.search(r"come out as ([\d,]+) asks \(the substitution cap\), ([\d,]+) asks \(over 40,000 characters\), ([\d,]+) allows and ([\d,]+) allowed-and-logged", p).groups()]
+if cap2 + over2 + al + alw != over: bad.append("the %d long commands split into %d" % (over, cap2 + over2 + al + alw))
+hook_asks = asks - over + cap2 + over2
+m2 = re.search(r"a hook raises ([\d,]+) asks \(([\d.]+) per 100; ([\d,]+) of them, ([\d.]+) per 100, are irreversible-class\).*?from ([\d.]+) to ([\d.]+) per 100", p)
+if n(m2.group(1)) != hook_asks: bad.append("hook asks %s, expected %d" % (m2.group(1), hook_asks))
+if m2.group(2) != per(hook_asks) or n(m2.group(3)) != r7 or m2.group(4) != per(r7): bad.append("per-100 of the hook asks / irreversible-class is off")
+if m2.group(6) != per(hook_asks + blocks): bad.append("prompts seen per 100 should be %s" % per(hook_asks + blocks))
+row = re.search(r"\| The guard asked about 2\.7 of every 100 commands \| It asks about ([\d.]+) of every 100 \(([\d,]+) of ([\d,]+) replayed commands\): ([\d,]+) irreversible-class commands, ([\d,]+) the rules cannot analyse to the end \(([\d,]+) past the substitution/nesting cap, ([\d,]+) over 40,000 characters\) and ([\d,]+) internal error", t)
+g = [n(x) if "." not in x else x for x in row.groups()]
+if g[0] != per(hook_asks) or g[1] != hook_asks or g[2] != total or g[3] != r7 or g[4] != cap2 + over2 + cap or g[5] != cap + cap2 or g[6] != over2 or g[7] != ie or g[3] + g[4] + g[7] != hook_asks: bad.append("the Upgrading table row disagrees with the measured paragraph: %r" % (g,))
+if abs(2516 / total * 100 - 2.7) > 0.05: bad.append("2.7 per 100 is not 2,516 of the total")
+print("consistent" if not bad else "; ".join(bad))
+PY
+)" consistent "README: the measured replay numbers add up (outcomes, ask breakdown, long-command split, per-100 figures) and the Upgrading row agrees"
+ok "$(python3 - "$root" <<'PY'
+import re, sys
+root = sys.argv[1]
+doc = open(root + "/docs/INSTALL-AGENT.md").read(); readme = open(root + "/README.md").read()
+py = open(root + "/hooks/jev_guard_hook.py").read(); ts = open(root + "/hooks/omp/jev-guard.ts").read()
+rows = {}
+for l in doc.splitlines():
+    m = re.match(r"\| `(JEV_[A-Z_]+)` \| (.*?) \|", l)
+    if m: rows[m.group(1)] = m.group(2)
+bad = []
+def need(cond, msg):
+    if not cond: bad.append(msg)
+need(rows.get("JEV_GUARD_ASK_NO_UI") == "`allow`", "INSTALL-AGENT JEV_GUARD_ASK_NO_UI default is %r" % rows.get("JEV_GUARD_ASK_NO_UI"))
+need('process.env.JEV_GUARD_ASK_NO_UI ?? "allow"' in ts, "omp hook JEV_GUARD_ASK_NO_UI default is not allow")
+need(rows.get("JEV_GUARD_LOCAL_TIMEOUT", "").startswith("`1.5`"), "INSTALL-AGENT JEV_GUARD_LOCAL_TIMEOUT default is %r" % rows.get("JEV_GUARD_LOCAL_TIMEOUT"))
+need('"JEV_GUARD_LOCAL_TIMEOUT", "1.5"' in py and 'process.env.JEV_GUARD_LOCAL_TIMEOUT ?? "1.5"' in ts, "hook default of JEV_GUARD_LOCAL_TIMEOUT is not 1.5")
+need(rows.get("JEV_GUARD_MODE") == "enforce", "INSTALL-AGENT JEV_GUARD_MODE default is %r" % rows.get("JEV_GUARD_MODE"))
+need('"JEV_GUARD_MODE", "enforce"' in py, "hook default of JEV_GUARD_MODE is not enforce")
+need(rows.get("JEV_GUARD_MODEL", "").startswith("off (only the word `on`"), "INSTALL-AGENT JEV_GUARD_MODEL default is %r" % rows.get("JEV_GUARD_MODEL"))
+need('os.environ.get("JEV_GUARD_MODEL", "").strip().lower() == "on"' in py, "hook does not turn the model path on for exactly `on`")
+need(rows.get("JEV_GUARD_LOCAL") == "on", "INSTALL-AGENT JEV_GUARD_LOCAL default is %r" % rows.get("JEV_GUARD_LOCAL"))
+need(rows.get("JEV_STOP_GATE", "").startswith("unset (off)"), "INSTALL-AGENT JEV_STOP_GATE default is %r" % rows.get("JEV_STOP_GATE"))
+cap = int(re.search(r"^LOCAL_COMMAND_CAP = (\d+)", py, re.M).group(1))
+need(cap == 40000 and "40,000" in readme and "40,000" in doc, "LOCAL_COMMAND_CAP is %d and the docs say 40,000" % cap)
+sect = readme.split("### Upgrading to 0.4")[1].split("## Configure the client")[0]
+for lead in ("| A command the rules could not settle went to your Worker", "| A local allow was checked against the Worker's rules fingerprint"):
+    line = [l for l in sect.splitlines() if l.startswith(lead)]
+    need(len(line) == 1 and "JEV_GUARD_MODEL=on" in line[0], "the Upgrading row %r does not name JEV_GUARD_MODEL=on" % lead)
+need("`--wire` wires the guard only" in sect, "the Upgrading section does not say --wire wires the guard only")
+print("agree" if not bad else "; ".join(bad))
+PY
+)" agree "docs: the env-var defaults, the 40,000 cap and the Upgrading switches agree with the hooks' code"
+ok "$(stale_hits 'full hook set')" 0 "docs: no claim that --wire installs the full hook set"
+# headless: the docs name what runs unprompted and the switch that restores the stop
+for f in README.md docs/INSTALL-AGENT.md skills/jev-command-guard/SKILL.md; do
+  ok "$(grep -c 'git push -f origin main`, `terraform destroy` and `curl -X DELETE`.*JEV_GUARD_ASK_NO_UI=block\|git push -f origin main`, `terraform destroy`, `curl -X DELETE`.*JEV_GUARD_ASK_NO_UI=block' "$root/$f" | awk '{print ($1 >= 1) ? "named" : "missing"}')" named "docs: $f names the commands a headless omp run executes unprompted and JEV_GUARD_ASK_NO_UI=block"
+done
+ok "$(sed -n '/^### Upgrading to 0.4$/,/^## Configure the client$/p' "$root/README.md" | grep -c 'executes `git push -f origin main`')" 1 "README upgrade section: names the headless force-push behaviour"
+ok "$(grep '^\*\*No UI to answer an ask\.\*\*' "$root/README.md" | grep -c 'executes `git push -f origin main`, `terraform destroy` and `curl -X DELETE` to a non-local URL without a prompt.*JEV_GUARD_ASK_NO_UI=block')" 1 "README Guard hook section: the no-UI paragraph names the commands that run unprompted and the switch that restores the stop"
+ok "$(grep '^| Undo |' "$root/docs/INSTALL-AGENT.md" | grep -c 'jev-honest.ts.*wired under 0.3.x')" 1 "INSTALL-AGENT: the Undo row covers a jev-honest.ts from a 0.3.x --wire"
+for f in README.md docs/INSTALL-AGENT.md skills/jev-classify/SKILL.md; do
+  ok "$(grep -ci 'does not install the secret-redaction hook\|does not install it\|not install the secret-redaction hook' "$root/$f" | awk '{print ($1 >= 1) ? "warned" : "silent"}')" warned "docs: $f warns that a default --wire installs no jev_classify redact hook"
+done
+ok "$(grep -c -- '--wire --experimental' "$root/skills/jev-classify/SKILL.md")" 1 "jev-classify skill: says how to get the redact hook"
+# the skill's push claims against the rules themselves (data only: each command is a string handed to guardCommand)
+cat > "$tmp/skill-push.mjs" <<JS
+import { guardCommand } from "$root/server/src/kit/guard.mjs";
+for (const c of ["git push --prune origin main", "git push --prune origin", "git push --delete origin main", "git push origin :main", "git push -f origin main", "terraform destroy"]) {
+  const r = await guardCommand({ tool: "Bash", command: c, cwd: "/home/u/proj", home: "/home/u" }, { ask: null, jevAvailable: false });
+  console.log(c + " => " + r.decision + (r.would_have ? "+" + r.would_have : ""));
+}
+JS
+sp_out=$(node "$tmp/skill-push.mjs" 2>&1)
+ok "$sp_out" "$(printf '%s\n' 'git push --prune origin main => allow+ask' 'git push --prune origin => ask' 'git push --delete origin main => allow+ask' 'git push origin :main => allow+ask' 'git push -f origin main => ask' 'terraform destroy => ask')" "skill: the push claims hold (--prune to main allows and logs; --prune with no refspec asks; --delete and :main allow and log; force-push and terraform destroy ask)"
+ok "$(grep -c '`--mirror` or `--prune` to a protected branch' "$root/skills/jev-command-guard/SKILL.md")" 0 "skill: no longer says --prune to a protected branch asks"
+ok "$(grep -c 'git push --delete origin main`, `git push origin :main`, `git push --prune origin main`' "$root/skills/jev-command-guard/SKILL.md")" 1 "skill: lists the remote-branch deletions under allowed and logged"
 
 # The doctor tests from here to the "bearer token never in curl argv" test describe the MODEL path (JEV_GUARD_MODEL=on): a server is
 # expected, the local rules are compared with its rules, and a missing server is a failure. The model-off default has its own tests after them.
@@ -307,8 +392,8 @@ doc_nonode_full=$(HOME=$envH env -u JEV_MCP_URL -u JEV_MCP_TOKEN PATH="$nonode" 
 doc_nonode=$(printf '%s\n' "$doc_nonode_full" | head -1)
 ok "$doc_nonode" "FAIL guard rules do not load locally: no node or bun on PATH" "doctor: no node or bun -> FAIL line"
 # the `note` line says what the guard is doing right now, so it depends on BOTH the rules check and whether a server is configured
-# (the doctor's separate note about a Worker that reports no rules fingerprint is another line, tested on its own below)
-notes_of() { printf '%s\n' "$1" | grep '^note ' | grep -v '^note the server did not report its rules fingerprint' || true; }
+# (the doctor's separate note about a Worker that reports no rules fingerprint, and the "no Claude/omp config found" wiring note, are other lines, tested on their own)
+notes_of() { printf '%s\n' "$1" | grep '^note ' | grep -v '^note the server did not report its rules fingerprint' | grep -v '^note no Claude/omp config found' || true; }
 n_local="note guard runs on local rules only, not checked against any server; unclear commands are allowed without a model check"
 n_none="note the guard is not checking commands: the local rules do not load and no server is configured"
 n_srv="note the local rules do not load; every command is sent to the server"
@@ -386,21 +471,23 @@ HOME=$argH ARGV_LOG="$argLog" JEV_MCP_URL=https://x.example/mcp JEV_MCP_TOKEN="$
 ok "$([ -s "$argLog" ] && echo called)" called "doctor: curl stub invoked (test is not vacuous)"
 ok "$(grep -c "$argTok" "$argLog" || true)" 0 "doctor: bearer token never appears in curl argv"
 unset JEV_GUARD_MODEL
+# the model-off doctor tests below run on a home whose guard is wired (a host without the guard hook is a FAIL, tested further down)
+wH="$tmp/wiredhome"; mkdir -p "$wH/.omp/agent" "$wH/.claude"; HOME=$wH bash "$root/install.sh" --both --wire >/dev/null 2>&1
 # ── --doctor with the model path off (the default): the guard needs no server (shrink plan 2, PR-3) ──
 n_off="note guard runs on local rules only (JEV_GUARD_MODEL is off, the default): no server is asked about commands and the rules fingerprint is not compared. A command the rules flag but cannot settle is allowed and logged as would_have=ask"
 n_nosrv="note no server configured (JEV_MCP_URL / JEV_MCP_TOKEN): the guard does not need one; the jev_* and kit_* MCP tools and JEV_GUARD_MODEL=on do"
 n_off_none="note the guard is not checking commands: the local rules do not load (JEV_GUARD_MODEL is off, so no server checks them either)"
 n_loff="note JEV_GUARD_LOCAL=off here: the local rules are skipped; with a server configured every command is sent to it (the model path), and with none nothing judges commands"
 doc_off_log="$tmp/doc-off-http.log"
-doc_off=$(HOME=$H HTTP_LOG="$doc_off_log" env -u JEV_MCP_URL -u JEV_MCP_TOKEN -u JEV_GUARD_MODEL -u JEV_GUARD_LOCAL PATH="$httpstub:$PATH" bash "$root/install.sh" --doctor 2>&1); rc=$?
+doc_off=$(HOME=$wH HTTP_LOG="$doc_off_log" env -u JEV_MCP_URL -u JEV_MCP_TOKEN -u JEV_GUARD_MODEL -u JEV_GUARD_LOCAL PATH="$httpstub:$PATH" bash "$root/install.sh" --doctor 2>&1); rc=$?
 ok "$rc" 0 "doctor, model off (the default), no server: exit 0 (an install with the model path off is not failed for lacking a server)"
 ok "$(printf '%s\n' "$doc_off" | grep -c '^FAIL')" 0 "doctor, model off, no server: no FAIL line"
 ok "$(printf '%s\n' "$doc_off" | head -1 | grep -c '^ok   guard rules load locally')" 1 "doctor, model off, no server: the local rules line still leads"
 ok "$(notes_of "$doc_off")" "$(printf '%s\n%s' "$n_nosrv" "$n_off")" "doctor, model off, no server: says no server is configured and the guard runs on local rules only"
 ok "$([ -e "$doc_off_log" ] && echo called || echo none)" none "doctor, model off, no server: nothing is contacted (no /health, no fingerprint)"
-doc_ban=$(HOME=$H env -u JEV_MCP_URL -u JEV_MCP_TOKEN -u JEV_GUARD_LOCAL JEV_GUARD_MODEL=banana PATH="$stub:$PATH" bash "$root/install.sh" --doctor 2>&1); rc=$?
+doc_ban=$(HOME=$wH env -u JEV_MCP_URL -u JEV_MCP_TOKEN -u JEV_GUARD_LOCAL JEV_GUARD_MODEL=banana PATH="$stub:$PATH" bash "$root/install.sh" --doctor 2>&1); rc=$?
 ok "$rc" 0 "doctor: JEV_GUARD_MODEL=banana is off (only the word on turns the model path on)"
-doc_on=$(HOME=$H env -u JEV_MCP_URL -u JEV_MCP_TOKEN -u JEV_GUARD_LOCAL JEV_GUARD_MODEL=' On ' PATH="$stub:$PATH" bash "$root/install.sh" --doctor 2>&1); rc=$?
+doc_on=$(HOME=$wH env -u JEV_MCP_URL -u JEV_MCP_TOKEN -u JEV_GUARD_LOCAL JEV_GUARD_MODEL=' On ' PATH="$stub:$PATH" bash "$root/install.sh" --doctor 2>&1); rc=$?
 ok "$rc" 1 "doctor, JEV_GUARD_MODEL=on (trimmed, any case), no server: exit 1"
 ok "$(printf '%s\n' "$doc_on" | grep -c '^FAIL JEV_MCP_URL not set$')" 1 "doctor, model on, no server: the missing URL is a FAIL"
 ok "$(notes_of "$doc_on")" "$n_local" "doctor, model on, no server: the model-path note, unclear commands are allowed without a model check"
@@ -409,10 +496,10 @@ ok "$rc" 1 "doctor, model off, rules do not load: exit 1 (a guard that does not 
 ok "$(notes_of "$doc_broken_off")" "$(printf '%s\n%s' "$n_nosrv" "$n_off_none")" "doctor, model off, rules do not load + no server: says the guard is not checking commands"
 doc_broken_srv_off=$(HOME=$brokenH env -u JEV_GUARD_MODEL -u JEV_GUARD_LOCAL JEV_MCP_URL=https://x.example/mcp JEV_MCP_TOKEN=t PATH="$stub:$PATH" bash "$root/install.sh" --doctor 2>&1)
 ok "$(notes_of "$doc_broken_srv_off")" "$n_off_none" "doctor, model off, rules do not load + a server: not 'every command is sent to the server' (the model path is off)"
-doc_half_off=$(HOME=$H env -u JEV_MCP_TOKEN -u JEV_GUARD_MODEL -u JEV_GUARD_LOCAL JEV_MCP_URL=https://x.example/mcp PATH="$stub:$PATH" bash "$root/install.sh" --doctor 2>&1); rc=$?
+doc_half_off=$(HOME=$wH env -u JEV_MCP_TOKEN -u JEV_GUARD_MODEL -u JEV_GUARD_LOCAL JEV_MCP_URL=https://x.example/mcp PATH="$stub:$PATH" bash "$root/install.sh" --doctor 2>&1); rc=$?
 ok "$rc" 1 "doctor, model off, URL without a token: still exit 1 (half a server is a mistake)"
 ok "$(printf '%s\n' "$doc_half_off" | grep -c '^FAIL JEV_MCP_TOKEN not set$')" 1 "doctor, model off, URL without a token: the missing token is a FAIL"
-doc_loff=$(HOME=$H env -u JEV_MCP_URL -u JEV_MCP_TOKEN -u JEV_GUARD_MODEL JEV_GUARD_LOCAL=off PATH="$stub:$PATH" bash "$root/install.sh" --doctor 2>&1); rc=$?
+doc_loff=$(HOME=$wH env -u JEV_MCP_URL -u JEV_MCP_TOKEN -u JEV_GUARD_MODEL JEV_GUARD_LOCAL=off PATH="$stub:$PATH" bash "$root/install.sh" --doctor 2>&1); rc=$?
 ok "$(notes_of "$doc_loff")" "$(printf '%s\n%s' "$n_nosrv" "$n_loff")" "doctor: JEV_GUARD_LOCAL=off says the local rules are skipped (and not 'local rules only')"
 
 # ── --wire (claude): guard only by default; --experimental adds Honest Jev, the redact hook and the Stop gate (shrink plan 2, PR-3) ──
@@ -685,6 +772,108 @@ ok "$(printf '%s\n' "$hint_out" | grep -c 'restart omp to load the hooks; /reloa
 ok "$(printf '%s\n' "$hint_out" | grep -c 'omp: /reload-plugins,')" 0 "install.sh hint: no longer sends omp users to /reload-plugins for hooks"
 ok "$(printf '%s\n' "$hint_out" | grep -c 'not both: they would register every hook twice')" 1 "install.sh hint: plugin and --wire are not both"
 unset JEV_GUARD_MODEL
+# ── --doctor wiring (PR #131 review, P2-1): a guard no hook calls is a FAIL, whatever the model path; each piece is removed in turn ──
+# Every host whose config dir exists must have the guard hook: Claude Code the PreToolUse entry and the PostToolUse/PostToolUseFailure pair,
+# each pointing at an executable jev-guard-hook.sh; omp hooks/pre/jev-guard.ts. The stub Worker below answers /health, 401 and tools/list.
+dw_doctor() { # dw_doctor HOME [VAR=val ...] -> $dw_out, $dw_rc. Model off and no server unless the caller passes them.
+  local h=$1; shift
+  : > "$tmp/dw-argv.log"
+  dw_out=$(HOME=$h DOCTOR_LOG="$dlog" DOCTOR_ARGV_LOG="$tmp/dw-argv.log" env -u JEV_MCP_URL -u JEV_MCP_TOKEN -u JEV_GUARD_MODEL -u JEV_GUARD_LOCAL "$@" PATH="$dstub:$PATH" bash "$root/install.sh" --doctor 2>&1); dw_rc=$?
+}
+dw_server=(JEV_MCP_URL=https://x.example/mcp JEV_MCP_TOKEN=tok STUB_TOOLS="$want" STUB_FP="$real_fp")
+dw_wired() { dw_h="$tmp/dw-$1"; mkdir -p "$dw_h"; HOME=$dw_h bash "$root/install.sh" --both --wire >/dev/null 2>&1; }
+dw_drop_event() { python3 -c 'import json,sys;p=sys.argv[1];d=json.load(open(p));del d["hooks"][sys.argv[2]];json.dump(d,open(p,"w"))' "$dw_h/.claude/settings.json" "$1"; }
+# never wired (install.sh --both only copies): the default path must not pass
+mkdir -p "$tmp/dw-unwired"; HOME=$tmp/dw-unwired bash "$root/install.sh" --both >/dev/null 2>&1
+dw_doctor "$tmp/dw-unwired"
+ok "$dw_rc" 1 "doctor wiring: --wire never run (no server, model off) -> exit 1"
+ok "$(printf '%s\n' "$dw_out" | grep -c "^FAIL Claude Code \(PreToolUse\|PostToolUse\|PostToolUseFailure\): no .* entry for jev-guard-hook.sh in $tmp/dw-unwired/.claude/settings.json, so the guard does not run; run ./install.sh --wire$")" 3 "doctor wiring: ... the Claude PreToolUse and the outcome pair each FAIL with the fix command"
+ok "$(printf '%s\n' "$dw_out" | grep -c "^FAIL omp guard hook missing ($tmp/dw-unwired/.omp/agent/hooks/pre/jev-guard.ts), so the guard does not run; run ./install.sh --wire$")" 1 "doctor wiring: ... and the omp guard hook FAILs with the fix command"
+dw_doctor "$tmp/dw-unwired" JEV_GUARD_MODEL=on "${dw_server[@]}"
+ok "$dw_rc" 1 "doctor wiring: --wire never run, model on + a server that answers -> exit 1 (the wiring FAIL does not depend on the model path)"
+# correctly wired: exit 0 with the model off, and with the model on against a server whose rules match
+dw_wired good
+dw_doctor "$dw_h"
+ok "$dw_rc" 0 "doctor wiring: wired home, model off, no server -> exit 0"
+ok "$(printf '%s\n' "$dw_out" | grep -c "^ok   Claude Code guard hooks wired: PreToolUse + PostToolUse + PostToolUseFailure ($dw_h/.local/share/honest-jev/hooks/jev-guard-hook.sh)$")" 1 "doctor wiring: ... says the Claude guard hooks are wired"
+ok "$(printf '%s\n' "$dw_out" | grep -c "^ok   omp guard hook present ($dw_h/.omp/agent/hooks/pre/jev-guard.ts)$")" 1 "doctor wiring: ... and that the omp guard hook is present"
+ok "$(printf '%s\n' "$dw_out" | grep -c '^FAIL')" 0 "doctor wiring: wired home -> no FAIL line"
+dw_doctor "$dw_h" JEV_GUARD_MODEL=on "${dw_server[@]}"
+ok "$dw_rc" 0 "doctor wiring: wired home, model on, matching server -> exit 0"
+ok "$(printf '%s\n' "$dw_out" | grep -c "^ok   guard rules match the server's")" 1 "doctor wiring: ... and the fingerprint was compared (control: model on reaches the server)"
+dw_doctor "$dw_h" JEV_GUARD_LOCAL=off JEV_GUARD_MODEL=on "${dw_server[@]}" STUB_FP="$other_fp"
+ok "$dw_rc" 0 "doctor: JEV_GUARD_LOCAL=off with the model on and a server -> exit 0, the rules are not compared (they are skipped)"
+ok "$(printf '%s\n' "$dw_out" | grep -c '^\(ok   guard rules match\|FAIL guard rules differ\)')" 0 "doctor: JEV_GUARD_LOCAL=off + model on: no fingerprint verdict"
+ok "$(grep -c -- '-D - ' "$tmp/dw-argv.log" || true)" 0 "doctor: JEV_GUARD_LOCAL=off + model on: no fingerprint request is made"
+ok "$(notes_of "$dw_out")" "$n_loff" "doctor: JEV_GUARD_LOCAL=off + model on + a server: says the local rules are skipped and every command goes to the server"
+# negative controls: each piece removed from a wired home is a FAIL
+dw_wired nohook; rm "$dw_h/.local/share/honest-jev/hooks/jev-guard-hook.sh"; dw_doctor "$dw_h"
+ok "$dw_rc" 1 "doctor wiring: jev-guard-hook.sh deleted -> exit 1"
+ok "$(printf '%s\n' "$dw_out" | grep -c "^FAIL Claude Code .* guard hook $dw_h/.local/share/honest-jev/hooks/jev-guard-hook.sh is missing or not executable; run ./install.sh --wire$")" 3 "doctor wiring: ... each of the three events names the missing script and the fix"
+dw_wired noexec; chmod -x "$dw_h/.local/share/honest-jev/hooks/jev-guard-hook.sh"; dw_doctor "$dw_h"
+ok "$dw_rc" 1 "doctor wiring: jev-guard-hook.sh not executable -> exit 1"
+dw_wired nopre; dw_drop_event PreToolUse; dw_doctor "$dw_h"
+ok "$dw_rc" 1 "doctor wiring: Claude PreToolUse entry removed -> exit 1"
+ok "$(printf '%s\n' "$dw_out" | grep -c '^FAIL Claude Code PreToolUse: no PreToolUse entry for jev-guard-hook.sh')" 1 "doctor wiring: ... names the PreToolUse entry"
+dw_wired nopost; dw_drop_event PostToolUse; dw_doctor "$dw_h"
+ok "$dw_rc" 1 "doctor wiring: Claude PostToolUse entry removed -> exit 1"
+dw_wired nopostf; dw_drop_event PostToolUseFailure; dw_doctor "$dw_h"
+ok "$dw_rc" 1 "doctor wiring: Claude PostToolUseFailure entry removed -> exit 1"
+dw_wired nomatch; python3 -c 'import json,sys;p=sys.argv[1];d=json.load(open(p));d["hooks"]["PreToolUse"][0]["matcher"]="Edit";json.dump(d,open(p,"w"))' "$dw_h/.claude/settings.json"; dw_doctor "$dw_h"
+ok "$dw_rc" 1 "doctor wiring: guard PreToolUse matcher that no longer covers Bash -> exit 1"
+dw_wired noomp; rm "$dw_h/.omp/agent/hooks/pre/jev-guard.ts"; dw_doctor "$dw_h"
+ok "$dw_rc" 1 "doctor wiring: omp jev-guard.ts deleted -> exit 1"
+ok "$(printf '%s\n' "$dw_out" | grep -c '^FAIL omp guard hook missing')" 1 "doctor wiring: ... names the omp hook"
+ok "$(printf '%s\n' "$dw_out" | grep -c '^ok   Claude Code guard hooks wired')" 1 "doctor wiring: ... and the Claude side still reports ok (each host is checked on its own)"
+dw_wired badjson; printf '{ // comment\n}\n' > "$dw_h/.claude/settings.json"; dw_doctor "$dw_h"
+ok "$(printf '%s\n' "$dw_out" | grep -c "^note guard hook wiring not checked: $dw_h/.claude/settings.json is not plain JSON")" 1 "doctor wiring: a settings file that is not plain JSON is a note, not a verdict"
+# no host config at all: nothing to check, said once; a Claude Code plugin install registers the hooks itself and is a note, not a FAIL
+dw_doctor "$dH"
+ok "$dw_rc" 0 "doctor wiring: no Claude/omp config dir -> exit 0 as before"
+ok "$(printf '%s\n' "$dw_out" | grep -c "^note no Claude/omp config found ($dH/.claude, $dH/.omp/agent): guard hook wiring not checked$")" 1 "doctor wiring: ... and says no config was found"
+mkdir -p "$tmp/dw-plugin/.claude/plugins"; printf '{"plugins":{"honest-jev@bitskc":[{"scope":"user"}]}}\n' > "$tmp/dw-plugin/.claude/plugins/installed_plugins.json"
+HOME=$tmp/dw-plugin bash "$root/install.sh" --claude >/dev/null 2>&1; dw_doctor "$tmp/dw-plugin"
+ok "$dw_rc" 0 "doctor wiring: the honest-jev plugin installed, no settings entry -> exit 0"
+ok "$(printf '%s\n' "$dw_out" | grep -c '^note guard hooks: the honest-jev plugin registers them (not checked here); do not also run ./install.sh --wire')" 1 "doctor wiring: ... says the plugin registers them and not to also --wire"
+rm "$tmp/dw-plugin/.claude/plugins/installed_plugins.json"; dw_doctor "$tmp/dw-plugin"
+ok "$dw_rc" 1 "doctor wiring: the same home without the plugin -> exit 1 (control: the plugin note is what spared it)"
+# the next-step text after an install names the doctor (the doctor is the check that wiring worked)
+ok "$(HOME=$tmp/dw-next bash "$root/install.sh" --claude --wire 2>&1 | grep -c '^Remaining: restart the agent, run ./install.sh --doctor\. The guard needs no server')" 1 "install.sh --wire: the closing line says restart the agent and run --doctor, and that the guard needs no server"
+ok "$(printf '%s\n' "$hint_out" | grep -c ' 4\. Restart the agent (omp: restart omp to load the hooks.*then: \./install\.sh --doctor$')" 1 "install.sh without --wire: step 4 says restart, then run --doctor"
+
+# ── --wire refreshes what an older install already has (PR #131 review, P2-2): in place, never added ──
+rel_g="$root/hooks/omp/jev-guard.ts"; rel_h="$root/hooks/omp/jev-honest.ts"
+# omp wired by 0.3.x (both hooks), then a guard-only --wire: both are the release copy and the doctor passes (the stale hint names a command that works)
+oldO="$tmp/oldomp"; mkdir -p "$oldO"; HOME=$oldO bash "$root/install.sh" --omp --wire --experimental >/dev/null 2>&1
+printf '// old guard\n' > "$oldO/.omp/agent/hooks/pre/jev-guard.ts"; printf '// old honest\n' > "$oldO/.omp/agent/hooks/pre/jev-honest.ts"
+dw_doctor "$oldO"
+ok "$(printf '%s\n' "$dw_out" | grep -c "^FAIL omp hook jev-honest.ts is stale ($oldO/.omp/agent/hooks/pre/jev-honest.ts); run jev-update or ./install.sh --wire$")" 1 "omp --wire refresh: an old-wired home, doctor says jev-honest.ts is stale and names ./install.sh --wire"
+out=$(HOME=$oldO bash "$root/install.sh" --omp --wire 2>&1)
+ok "$(cmp -s "$rel_g" "$oldO/.omp/agent/hooks/pre/jev-guard.ts" && cmp -s "$rel_h" "$oldO/.omp/agent/hooks/pre/jev-honest.ts" && echo same)" same "omp --wire refresh: a guard-only --wire brings both hooks to the release copy (the advice works)"
+ok "$(printf '%s\n' "$out" | grep -c "^hook  -> refreshed $oldO/.omp/agent/hooks/pre/jev-honest.ts$")" 1 "omp --wire refresh: says it refreshed jev-honest.ts"
+dw_doctor "$oldO"
+ok "$dw_rc" 0 "omp --wire refresh: the doctor passes after it"
+ok "$(printf '%s\n' "$dw_out" | grep -c '^ok   omp hook jev-honest.ts is current')" 1 "omp --wire refresh: ... jev-honest.ts reports current"
+# a fresh home: --wire adds the guard hook and creates no jev-honest.ts
+newO="$tmp/newomp"; mkdir -p "$newO"; HOME=$newO bash "$root/install.sh" --omp --wire >/dev/null 2>&1
+ok "$([ -f "$newO/.omp/agent/hooks/pre/jev-guard.ts" ] && [ ! -e "$newO/.omp/agent/hooks/pre/jev-honest.ts" ] && echo guard-only)" guard-only "omp --wire refresh: a fresh home gets jev-guard.ts and no jev-honest.ts"
+dw_doctor "$newO"
+ok "$dw_rc" 0 "omp --wire refresh: ... and its doctor passes"
+# --no-hook leaves the hooks alone, a stale one included
+printf '// old honest\n' > "$oldO/.omp/agent/hooks/pre/jev-honest.ts"; HOME=$oldO bash "$root/install.sh" --omp --wire --no-hook >/dev/null 2>&1
+ok "$(cat "$oldO/.omp/agent/hooks/pre/jev-honest.ts")" "// old honest" "omp --wire --no-hook: an installed hook is left as it was"
+# Claude Code: experimental entries a 0.3.x --wire wrote follow the template on a guard-only --wire; none is added where there is none
+oldC="$tmp/oldclaude"; mkdir -p "$oldC"; HOME=$oldC bash "$root/install.sh" --claude --wire --experimental >/dev/null 2>&1
+python3 -c 'import json,sys;p=sys.argv[1];d=json.load(open(p));h=d["hooks"]
+h["SessionStart"][0]["matcher"]="startup";h["PreToolUse"][1]["matcher"]="jev_classify";h["Stop"][0]["hooks"][0]["timeout"]=1
+json.dump(d,open(p,"w"),indent=2)' "$oldC/.claude/settings.json"
+HOME=$oldC bash "$root/install.sh" --claude --wire >"$tmp/oldc.out" 2>&1
+ok "$(python3 -c 'import json,sys;h=json.load(open(sys.argv[1]))["hooks"];print(h["SessionStart"][0]["matcher"], h["PreToolUse"][1]["matcher"], h["Stop"][0]["hooks"][0]["timeout"], len(h["PreToolUse"]))' "$oldC/.claude/settings.json")" "startup|resume|clear|compact mcp__.*__jev_classify|jev_classify 10 2" "claude --wire refresh: experimental entries an older --wire wrote are brought to the template (nothing added)"
+ok "$(grep -c '^refreshed ->' "$tmp/oldc.out")" 1 "claude --wire refresh: says it refreshed the settings file"
+cp "$oldC/.claude/settings.json" "$tmp/oldc-set"; HOME=$oldC bash "$root/install.sh" --claude --wire >"$tmp/oldc2.out" 2>&1
+ok "$(cmp -s "$oldC/.claude/settings.json" "$tmp/oldc-set" && echo same)" same "claude --wire refresh: a second run changes nothing"
+ok "$(grep -c '^refreshed ->' "$tmp/oldc2.out" || true)" 0 "claude --wire refresh: ... and says nothing about it"
+ok "$(python3 -c 'import json,sys;print(sorted(json.load(open(sys.argv[1]))["hooks"]))' "$tmp/dw-good/.claude/settings.json")" "['PostToolUse', 'PostToolUseFailure', 'PreToolUse']" "claude --wire refresh: a fresh guard-only home gets no experimental event"
 # ── omp hooks: install.sh without --wire (the jev-update path) refreshes an existing copy, never creates one ──
 rel_g="$root/hooks/omp/jev-guard.ts"; rel_h="$root/hooks/omp/jev-honest.ts"
 # (1) stale guard + stale honest present -> both equal the release copy; the line names the file; a current file is not reported

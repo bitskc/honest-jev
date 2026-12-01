@@ -20,7 +20,7 @@ The rules run locally and deterministically: no model call, no network. They mat
 | **allow** | everything else; some allows are flagged and logged (next section) | `git push origin feature`, `rm -rf node_modules`, `source .env` |
 
 **Still asks:**
-- `git push` with force, lease, `+ref`, `--mirror` or `--prune` to a protected branch (`main`, `master`, `refs/heads/...`), to a ref the guard cannot prove (`HEAD`, `$var`, a glob, the matching refspec) or with no refspec; any push containing a word bash may expand; a force or `--prune` push run by `xargs`, `parallel`, `find -exec` or `sh -c`. Real `git filter-branch` and `filter-repo` (a `--version` or `--help` probe is allowed).
+- `git push` with force, lease or `+ref` to a protected branch (`main`, `master`, `refs/heads/...`), or `--mirror`; a push to a ref the guard cannot prove (`HEAD`, `$var`, a glob, the matching refspec) or with no refspec; `--prune` with no refspec or with a glob refspec (`git push --prune origin main` names a literal branch: it is allowed and logged, not asked); any push containing a word bash may expand; a force or `--prune` push run by `xargs`, `parallel`, `find -exec` or `sh -c`. Real `git filter-branch` and `filter-repo` (a `--version` or `--help` probe is allowed).
 - `DROP` statements sent to a database client (`psql -c`, piped in), `redis-cli FLUSHALL`, `docker volume rm|prune`, `docker compose down -v`, `docker system prune -a`, `supabase db reset`.
 - `rm -rf ~/<personal dir>` (also `cd` there, then `rm -rf` of a whole-directory glob); `find` reaching `/` or `~` or an unfiltered `find . -delete`; `xargs rm` or `find -exec rm` fed a proven root, home or system tree; `rm -rf *` or `.` with an unknown cwd.
 - `terraform destroy` and `apply -auto-approve` (also `tofu`), `pulumi destroy` and `up --yes`, `helm uninstall`, cloud delete commands such as `aws s3 rm --recursive`.
@@ -33,6 +33,7 @@ The reply carries `decision: "allow"` and `would_have: "ask"`; the ledger row re
 - secret-exposure shapes the rules do not print or dump: credential globs (`cat credentials*`), `grep` of secret names, `source` of another secret store (`source ~/.aws/credentials`, `.env.json`), `set -x; source .env`, `Read` of `config/secrets.yml`, an inline literal secret on a command line;
 - R10 flagged commands: uploads (`scp db.dump prod:/tmp`, `rsync -a ./ prod:/srv`, `scp -r .`), `npm publish`, database writes, `kubectl delete|drain|cordon|scale`, container state changes (`docker stop|rm`), writes outside the working tree;
 - `git reset --hard`, `git branch -D`, `git clean -f`, `git tag -d`, `git update-ref -d`, a force push to only literal non-protected refspecs, `curl ... | sh` and similar;
+- **remote-branch deletions, `main` included:** `git push --delete origin main`, `git push origin :main`, `git push --prune origin main`. They are never asked, in any mode, and nothing in the headless setting below changes that; only the ledger row records them.
 - `find -exec rm` or `xargs rm` on a target that is not a proven root, home or system tree; `rm -rf .` or `*` in a known project cwd.
 
 A command the rules flag but cannot settle (an R10 flag, an ambiguous secret path) is also allowed, with `fail_reason: no_upstream` and `would_have: "ask"`, because the model path is off by default.
@@ -43,7 +44,7 @@ The local rules judge the whole command up to 40,000 characters (a `file_path` o
 
 ### Headless and no UI
 
-With no UI to answer an ask (headless omp), `JEV_GUARD_ASK_NO_UI` decides: default `allow` runs the guard's ask and logs outcome `no_ui_allowed`; `block` stops it (outcome `no_ui`). An ask from a user policy gate and the oversize ask always block there. Claude Code headless (`claude -p`) turns an ask into a platform denial whatever the variable says. `JEV_GUARD_MODE=shadow` never blocks and only logs.
+With no UI to answer an ask (headless omp), `JEV_GUARD_ASK_NO_UI` decides: default `allow` runs the guard's ask and logs outcome `no_ui_allowed`; `block` stops it (outcome `no_ui`). **So with the default a headless omp run executes `git push -f origin main`, `terraform destroy` and `curl -X DELETE` to a non-local URL without a prompt; set `JEV_GUARD_ASK_NO_UI=block` to restore the stop.** An ask from a user policy gate and the oversize ask always block there. Claude Code headless (`claude -p`) turns an ask into a platform denial whatever the variable says. `JEV_GUARD_MODE=shadow` never blocks and only logs.
 
 ### When the local rules cannot run
 

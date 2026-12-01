@@ -5,12 +5,12 @@
 #   ./install.sh --project DIR  # project scope: DIR/.omp/skills and DIR/.claude/skills instead of ~
 #   ./install.sh --wire         # ALSO merge the MCP entry + the guard hooks (PreToolUse, and the PostToolUse/PostToolUseFailure pair that
 #                               # records whether an asked command ran) into the agent config. Backs up first. Token-free (writes
-#                               # ${JEV_MCP_URL}/${JEV_MCP_TOKEN} references only). Guard only: no Honest Jev, no redact hook, no Stop gate.
+#                               # ${JEV_MCP_URL}/${JEV_MCP_TOKEN} references only). Guard only: no Honest Jev, no redact hook, no Stop gate; a hook an older --wire installed is refreshed, never added.
 #   ./install.sh --wire --experimental   # ALSO the experimental hooks: Honest Jev levels (+ omp jev-honest.ts), the jev_classify redact hook, the Stop gate
 #   ./install.sh --no-hook      # with --wire: skip all hooks
 #   ./install.sh --save-env     # write JEV_MCP_URL/JEV_MCP_TOKEN from the CURRENT environment to ~/.config/jev/env (0600)
-#   ./install.sh --doctor       # check the guard's local rules; with a server also /health, auth and tool count (EXPECTED_TOOLS below), and with
-#                               # JEV_GUARD_MODEL=on the rules fingerprint. Reads JEV_GUARD_MODEL from its own environment. Never prints the token.
+#   ./install.sh --doctor       # check the guard's local rules and that the guard is wired (FAIL with the fix when not); with a server also /health, auth and tool
+#                               # count (EXPECTED_TOOLS below), and with JEV_GUARD_MODEL=on the rules fingerprint. Reads JEV_GUARD_MODEL from its own environment. Never prints the token.
 #   ./install.sh --yes          # accepted for scripted use; the installer never prompts
 # Default (no --wire): copies files only; never edits your MCP or settings files and never touches a token.
 set -euo pipefail
@@ -145,6 +145,54 @@ for l in sys.stdin.read().splitlines():
     if l.startswith("{"): print(len(json.loads(l)["result"]["tools"])); break' 2>/dev/null || true)
     [ "$n" = "$EXPECTED_TOOLS" ] && ok "tools/list = $EXPECTED_TOOLS tools" || bad "tools/list returned '${n:-nothing}' (want $EXPECTED_TOOLS; bad token?)"
   fi
+  # Wiring. The rules can load and still judge nothing when no hook calls them, so every host whose config dir exists here must have the
+  # guard hook: Claude Code needs the guard PreToolUse entry and the PostToolUse/PostToolUseFailure pair in settings.json (or settings.local.json),
+  # each pointing at an executable jev-guard-hook.sh; omp needs hooks/pre/jev-guard.ts (the stale check below compares it with the release).
+  # Project-scope installs are not looked at. A Claude Code plugin registers the same hooks itself, so with the plugin installed and no
+  # settings entry it is a note (do not also run --wire: the hooks would run twice).
+  hosts=0
+  if [ -d "$claude_dir" ]; then
+    hosts=1; plugin=0; grep -qs honest-jev "$claude_dir/plugins/installed_plugins.json" && plugin=1
+    while IFS= read -r l; do case "$l" in ok\ *) ok "${l#ok }";; note\ *) echo "$l";; *) bad "${l#bad }";; esac; done < <(python3 - "$claude_dir" "$HOME" "$plugin" <<'PY'
+import json, os, re, sys
+cdir, home, plugin = sys.argv[1], sys.argv[2], sys.argv[3] == "1"
+def expand(c): return c.replace("${HOME}", home).replace("$HOME", home).replace("~", home)
+files = [os.path.join(cdir, n) for n in ("settings.json", "settings.local.json") if os.path.isfile(os.path.join(cdir, n))]
+cmds = {"PreToolUse": [], "PostToolUse": [], "PostToolUseFailure": []}
+for f in files:
+    try: hk = json.load(open(f)).get("hooks", {})
+    except Exception:
+        print("note guard hook wiring not checked: %s is not plain JSON" % f); sys.exit(0)
+    if not isinstance(hk, dict): continue
+    for ev, arr in hk.items():
+        if ev not in cmds or not isinstance(arr, list): continue
+        for e in arr:
+            if not isinstance(e, dict): continue
+            m = e.get("matcher")
+            if not (m in (None, "", "*", ".*") or (isinstance(m, str) and "Bash" in m)): continue
+            for h in e.get("hooks", []) if isinstance(e.get("hooks"), list) else []:
+                c = h.get("command") if isinstance(h, dict) else None
+                mm = re.search(r"(\S*jev-guard-hook\.sh)", c) if isinstance(c, str) else None
+                if mm: cmds[ev].append(expand(mm.group(1).strip("\"'")))
+if plugin and not cmds["PreToolUse"]:
+    print("note guard hooks: the honest-jev plugin registers them (not checked here); do not also run ./install.sh --wire, the hooks would run twice"); sys.exit(0)
+where = os.path.join(cdir, "settings.json"); nok = 0; okp = ""
+for ev in ("PreToolUse", "PostToolUse", "PostToolUseFailure"):
+    if not cmds[ev]:
+        print("bad Claude Code %s: no %s entry for jev-guard-hook.sh in %s, so the guard does not run; run ./install.sh --wire" % (ev, ev, where)); continue
+    good = [p for p in cmds[ev] if os.path.isfile(p) and os.access(p, os.X_OK)]
+    if good: okp = good[0]; nok += 1
+    else: print("bad Claude Code %s guard hook %s is missing or not executable; run ./install.sh --wire" % (ev, cmds[ev][0]))
+if nok == 3: print("ok Claude Code guard hooks wired: PreToolUse + PostToolUse + PostToolUseFailure (%s)" % okp)
+PY
+)
+  fi
+  if [ -d "$omp_dir" ]; then
+    hosts=1
+    [ -e "$omp_dir/hooks/pre/jev-guard.ts" ] && ok "omp guard hook present ($omp_dir/hooks/pre/jev-guard.ts)" \
+      || bad "omp guard hook missing ($omp_dir/hooks/pre/jev-guard.ts), so the guard does not run; run ./install.sh --wire"
+  fi
+  [ "$hosts" = 1 ] || echo "note no Claude/omp config found ($claude_dir, $omp_dir): guard hook wiring not checked"
   # omp loads its hooks from hooks/pre/, a copy made by --wire; a copy older than the installed release keeps running the old rules.
   # Absent hook: no line (omp is not wired here, or Claude Code only); a symlink is the user's to keep current, so it is compared by content too.
   for f in jev-guard.ts jev-honest.ts; do
@@ -221,7 +269,7 @@ fi
 if [ "$target" = claude ] || [ "$target" = both ]; then
   if [ -n "$project" ]; then copy_skills "$project/.claude/skills"; else copy_skills "$claude_dir/skills"; fi
 fi
-merge_json() { # merge_json FILE KIND [TEMPLATE...]  (kind: mcp | claude-hook | paths-claude | paths-any). Merges, keeps everything else; no-op when nothing changes.
+merge_json() { # merge_json FILE KIND [TEMPLATE...]  (kind: mcp | claude-hook | claude-hook-refresh | paths-claude | paths-any). Merges, keeps everything else; no-op when nothing changes.
   # paths-claude / paths-any only move hook and config paths from the pre-rename install dir to the current one (never create a file).
   python3 - "$1" "$2" "$HOME" "${@:3}" <<'PY'
 import json, os, re, shutil, sys, tempfile, time
@@ -284,7 +332,7 @@ if os.path.exists(path):
     except Exception as e: sys.exit(f"refusing to edit {path}: not plain JSON ({e}); merge by hand")
     if not isinstance(d, dict): sys.exit(f"refusing to edit {path}: top level is not a JSON object; merge by hand")
     if kind == "mcp" and not isinstance(d.get("mcpServers", {}), dict): sys.exit(f"refusing to edit {path}: mcpServers is not a JSON object; merge by hand")
-    if kind == "claude-hook":
+    if kind in ("claude-hook", "claude-hook-refresh"):
         hk = d.get("hooks", {})
         if not isinstance(hk, dict): sys.exit(f"refusing to edit {path}: hooks is not a JSON object; merge by hand")
         # every event the template will write into must already be a proper list-of-entries if present
@@ -311,8 +359,10 @@ else:
         return cmd.replace("${HOME}", home).replace("$HOME", home)
     def norm(cmd):
         return expand(cmd).replace("~", home) if isinstance(cmd, str) else cmd
-    hooks = d.setdefault("hooks", {})
+    refresh = kind == "claude-hook-refresh"  # update-only: entries already in the file are brought to the template; none is added
+    hooks = d.get("hooks", {}) if refresh else d.setdefault("hooks", {})
     for ev, entries in tpl_hooks.items():
+        if refresh and ev not in hooks: continue
         arr = hooks.setdefault(ev, [])
         for raw in entries:
             entry = json.loads(json.dumps(raw))  # deep copy so expand does not mutate the template on disk
@@ -329,12 +379,12 @@ else:
                     for h in e.get("hooks", []):
                         n = norm(h.get("command"))
                         if n in by: h.clear(); h.update(by[n])
-            else:
+            elif not refresh:
                 arr.append(entry)
 # unchanged content: leave the file, its formatting and its backups alone.
 # paths-* passes are silent when nothing moved (the later mcp/claude-hook pass reports the real status for the same file).
 if os.path.exists(path) and json.dumps(d, sort_keys=True) == before:
-    if kind not in ("paths-claude", "paths-any"):
+    if kind not in ("paths-claude", "paths-any", "claude-hook-refresh"):
         print("unchanged ->", path)
     sys.exit(0)
 # keep the first backup; a rerun adds a timestamped one instead of clobbering the original.
@@ -358,7 +408,7 @@ try:
 except BaseException:
     if os.path.exists(tmp): os.unlink(tmp)
     raise
-print(("migrated ->" if kind.startswith("paths-") else "wired ->"), path)
+print(("migrated ->" if kind.startswith("paths-") else "refreshed ->" if kind == "claude-hook-refresh" else "wired ->"), path)
 PY
 }
 if [ "$wire" = 1 ]; then
@@ -369,7 +419,8 @@ if [ "$wire" = 1 ]; then
     merge_json "$ocfg/mcp.json" mcp; hd="$ocfg/hooks/pre"
     if [ "$hook" = 1 ]; then
       mkdir -p "$hd"; cp "$share/hooks/omp/jev-guard.ts" "$hd/jev-guard.ts"
-      if [ "$exper" = 1 ]; then cp "$share/hooks/omp/jev-honest.ts" "$hd/jev-honest.ts"; echo "hook  -> $hd/jev-guard.ts + jev-honest.ts (experimental)"; else echo "hook  -> $hd/jev-guard.ts"; fi
+      if [ "$exper" = 1 ]; then cp "$share/hooks/omp/jev-honest.ts" "$hd/jev-honest.ts"; echo "hook  -> $hd/jev-guard.ts + jev-honest.ts (experimental)"
+      else echo "hook  -> $hd/jev-guard.ts"; refresh_omp_hooks "$hd"; fi  # an experimental hook an older --wire installed is refreshed in place, never added
     fi
   fi
   if [ "$target" = claude ] || [ "$target" = both ]; then
@@ -379,7 +430,11 @@ if [ "$wire" = 1 ]; then
     for f in settings.json settings.local.json; do merge_json "$cdir/$f" paths-claude; done  # every hook event, not only the guard
     if [ "$hook" = 1 ]; then
       if [ "$exper" = 1 ]; then merge_json "$cdir/settings.json" claude-hook "$here/config/claude-settings-hook.json" "$here/config/claude-settings-experimental.json"
-      else merge_json "$cdir/settings.json" claude-hook "$here/config/claude-settings-hook.json"; fi
+      else
+        merge_json "$cdir/settings.json" claude-hook "$here/config/claude-settings-hook.json"
+        # experimental entries an older --wire already put there follow the template (matcher, command), none is added
+        merge_json "$cdir/settings.json" claude-hook-refresh "$here/config/claude-settings-experimental.json"
+      fi
     fi
   fi
   echo "wired. Config holds only \${JEV_MCP_URL}/\${JEV_MCP_TOKEN} references: export them for the agent process (see --save-env)."
