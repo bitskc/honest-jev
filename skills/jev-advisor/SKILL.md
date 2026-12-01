@@ -10,6 +10,8 @@ description: >-
 
 # jev-advisor
 
+> **Experimental.** Opt-in; outside the guard's default wiring (see README).
+
 A lazy senior developer's reflexes (build less, reuse, stop early) turned into yes/no checks that Jev answers with probabilities. Jev gives numbers, not prose. You weigh them, the user decides.
 
 Tools on the `jev` MCP server (Claude Code: `mcp__jev__jev_noul`, `mcp__jev__jev_decide`). Shell fallback: `jev-call <tool> '<json>'`, shown below. `jev_noul` takes `propositions` (strings) and `context`; `jev_decide` takes `decision`, `evidence`, `priorities`, `candidates`. Inputs: `docs/TOOLS.md`. `jev_noul` replies with `results[]` in proposition order, each with `probability`.

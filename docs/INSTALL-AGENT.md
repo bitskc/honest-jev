@@ -1,6 +1,15 @@
 # Install honest-jev (agent runbook)
 
-You are a coding agent. A user gave you this repo URL. Follow this file top to bottom to connect them to a **Jev MCP server** and install the **skills + full hook set** (Honest Jev levels, guard, classify redact, Stop) for the host you run in. Do not skip the verification section.
+You are a coding agent. A user gave you this repo URL. Follow this file top to bottom to install the **skills + the guard hook** (local rules, no server) for the host you run in and, if the user wants the optional MCP tools or the model path, to connect them to a **Jev MCP server**. Do not skip the verification section.
+
+## What gets installed
+| Piece | By default (`--wire`) | Opt-in |
+|---|---|---|
+| Skills; `jev-call`, `jev-update`, `jev-report`, `jev-outcome`, `jev-policy` | yes | |
+| **Guard hook**: local rules, no server, no model call (PreToolUse, and the PostToolUse / PostToolUseFailure pair that records whether an asked command ran) | yes | |
+| MCP entry for the `jev` server (`${VAR}` references only) | yes; it needs a server only when the tools are used | |
+| Honest Jev levels, the `jev_classify` redact hook, the Stop gate, omp `jev-honest.ts` (all experimental) | no | `--wire --experimental` |
+| Model path: the Worker judges what the rules cannot settle, and local allows are checked against its rules fingerprint | no | `JEV_GUARD_MODEL=on` (needs a server) |
 
 ## Rules (read first)
 1. **Never** commit, print, log or echo `JEV_MCP_TOKEN`, `MCP_BEARER_TOKEN`, `AI_GATEWAY_API_KEY` or any API key. Don't put them in command arguments you will repeat, in chat, in git, or in config files. Config files hold only `${JEV_MCP_URL}` / `${JEV_MCP_TOKEN}` references. Real values live in `~/.config/jev/env` (mode 0600) or the host's secret store.
@@ -32,8 +41,8 @@ Pick the first match; if several agents are installed, install for each the user
 | **Cursor** | running inside Cursor; `~/.cursor/` | manual (Step 4c) |
 | other (Gemini CLI, Aider, Windsurf, ...) | none of the above | manual (Step 4c) |
 
-## Step 2: get a Jev MCP server (choose A or B)
-Ask the user: **"Is a Jev MCP server already deployed that you can use (by you or someone you trust: you need its URL and bearer token), or should I deploy one to your Cloudflare account?"** There is no public hosted server.
+## Step 2: get a Jev MCP server (optional: the guard needs none; choose A or B)
+Ask the user: **"The guard works without a server. Do you also want the MCP tools (`jev_*`, `kit_*`) or the model path (`JEV_GUARD_MODEL=on`)? If so: is a Jev MCP server already deployed that you can use (by you or someone you trust: you need its URL and bearer token), or should I deploy one to your Cloudflare account?"** If they want neither, skip to Step 3 (Step 5 then reports `note no server configured`, which is fine). There is no public hosted server.
 
 If the user already set honest-jev up on another machine, or on this machine for a different agent, the server exists: use Option A and do not deploy (see "Second machine or second agent" below).
 
@@ -66,7 +75,7 @@ Do not deploy and do not ask for Cloudflare access: run Step 0, Step 1, Option A
 )
 ```
 - A second agent on a machine whose `~/.config/jev/env` is already right: skip `--save-env`, run Step 3 for the new host (`--claude --wire`, `--omp --wire` or `--both --wire`), then Step 5.
-- Step 0 installs the latest release. If the server was deployed from an older one, Step 5 can report that the guard rules differ from the server's: redeploy from the first machine (`cd server && npm run deploy`; see Troubleshooting).
+- Step 0 installs the latest release. If the server was deployed from an older one and `JEV_GUARD_MODEL=on` is set, Step 5 can report that the guard rules differ from the server's: redeploy from the first machine (`cd server && npm run deploy`; see Troubleshooting). With the model path off (the default) a stale server changes nothing.
 
 ### Option B: self-host on Cloudflare Workers
 Requirements, ask the user for whatever is missing:
@@ -104,6 +113,7 @@ From the repo root:
 ./install.sh --both --wire       # both
 ./install.sh --claude --wire --project /path/to/repo   # project scope instead of user scope
 ./install.sh --omp --wire --no-hook                    # skip all hooks (MCP only)
+./install.sh --claude --wire --experimental            # also Honest Jev, the jev_classify redact hook and the Stop gate (omp: jev-honest.ts)
 ```
 Without `--wire` it copies the skills, the hook sources (`~/.local/share/honest-jev/hooks/`) and the helpers (`jev-call`, `jev-update`, `jev-report`, `jev-outcome`, `jev-policy`, `jev-policy-hook` in `~/.local/bin`), refreshes omp hook copies that already exist in `~/.omp/agent/hooks/pre/` (never creating one), and prints manual steps; it writes no config and creates no omp hook files. Make sure `~/.local/bin` is on `PATH`. `PI_CODING_AGENT_DIR` (default `~/.omp/agent`) and `CLAUDE_CONFIG_DIR` (default `~/.claude`) move the user-scope config directories, and `install.sh` honours both.
 
@@ -111,12 +121,12 @@ What `--wire` writes (no secrets, only `${VAR}` references):
 
 | Host | MCP entry | Skills | Hooks |
 |---|---|---|---|
-| omp | `~/.omp/agent/mcp.json` (project: `.omp/mcp.json`) | `~/.omp/agent/skills/` | `~/.omp/agent/hooks/pre/jev-guard.ts` + `jev-honest.ts` |
-| Claude Code | `~/.claude.json` top-level `mcpServers` (project: `.mcp.json`) | `~/.claude/skills/` | full set from `config/claude-settings-hook.json` into `~/.claude/settings.json` (levels + guard + classify redact + Stop) |
+| omp | `~/.omp/agent/mcp.json` (project: `.omp/mcp.json`) | `~/.omp/agent/skills/` | `~/.omp/agent/hooks/pre/jev-guard.ts` (`--experimental` adds `jev-honest.ts`) |
+| Claude Code | `~/.claude.json` top-level `mcpServers` (project: `.mcp.json`) | `~/.claude/skills/` | the guard set from `config/claude-settings-hook.json` into `~/.claude/settings.json` (PreToolUse + the PostToolUse / PostToolUseFailure pair); `--experimental` also merges `config/claude-settings-experimental.json` (Honest Jev levels + classify redact + Stop) |
 
 If a config file isn't plain JSON, the installer refuses to touch it; merge `config/*.json` by hand.
 
-**Claude Code: plugin or `--wire`, not both.** If the user already installed the plugin (`/plugin marketplace add bitskc/honest-jev`; ask, or check `/plugin`), do not run `--claude --wire`. The plugin registers its hooks from `hooks/claude-plugin-hooks.json` (commands under `${CLAUDE_PLUGIN_ROOT}`) and `--wire` writes the same hooks into `~/.claude/settings.json` from `config/claude-settings-hook.json` (commands under `~/.local/share/honest-jev`). The strings differ, so Claude Code cannot deduplicate them (and it does not deduplicate across settings and plugins even for identical strings: anthropics/claude-code issue 76297); all matching hooks run in parallel, so with both the guard judges every command twice (two decision rows) and the Honest Jev level hooks fire twice. The plugin ships skills and hooks but no MCP entry (`.claude-plugin/plugin.json` has only `hooks`): with the plugin, add the server with a project `.mcp.json` (`config/claude-mcp.json`, `${VAR}` references). Already ran `--claude --wire` and now want the plugin? Remove the `jev-guard-hook.sh` / `jev-honest-*` / `jev-classify-redact.js` / `jev-stop-verify.js` entries from `~/.claude/settings.json` (or restore its `.jev-bak`) first.
+**Claude Code: plugin or `--wire`, not both.** If the user already installed the plugin (`/plugin marketplace add bitskc/honest-jev`; ask, or check `/plugin`), do not run `--claude --wire`. The plugin registers its hooks from `hooks/claude-plugin-hooks.json` (commands under `${CLAUDE_PLUGIN_ROOT}`) and `--wire` writes the guard hooks into `~/.claude/settings.json` from `config/claude-settings-hook.json` (`--experimental` adds `config/claude-settings-experimental.json`; commands under `~/.local/share/honest-jev`). The strings differ, so Claude Code cannot deduplicate them (and it does not deduplicate across settings and plugins even for identical strings: anthropics/claude-code issue 76297); all matching hooks run in parallel, so with both the guard judges every command twice (two decision rows) and the Honest Jev level hooks fire twice. The plugin ships skills and hooks but no MCP entry (`.claude-plugin/plugin.json` has only `hooks`): with the plugin, add the server with a project `.mcp.json` (`config/claude-mcp.json`, `${VAR}` references). Already ran `--claude --wire` and now want the plugin? Remove the `jev-guard-hook.sh` / `jev-honest-*` / `jev-classify-redact.js` / `jev-stop-verify.js` entries from `~/.claude/settings.json` (or restore its `.jev-bak`) first.
 
 **omp needs a restart after `--wire`.** omp runs the hook copies in `~/.omp/agent/hooks/pre/` (made by `--wire`), not the files under `~/.local/share/honest-jev/hooks/omp/`. `/reload-plugins` refreshes skills, slash commands and MCP servers but not hooks (omp docs, marketplace.md: "restart the session for newly installed non-MCP tools, hooks, or extension modules"), so restart omp. Claude Code's hooks point into `~/.local/share/honest-jev/hooks/`, so `jev-update` refreshes them; `jev-update` (and `./install.sh` without `--wire`) likewise refreshes omp hook copies that already exist in `~/.omp/agent/hooks/pre/` — it never creates one (only `--wire` does). So after `jev-update`: restart omp to load the refreshed copies; do **not** re-run `./install.sh --omp --wire` just because you updated. Run `--omp --wire` only for a fresh install or when a hook file is absent. To see whether a copy differs from the release: `cmp ~/.local/share/honest-jev/hooks/omp/jev-guard.ts ~/.omp/agent/hooks/pre/jev-guard.ts` (same for `jev-honest.ts`), or `--doctor`, which reports a stale omp hook.
 
@@ -134,7 +144,7 @@ If a config file isn't plain JSON, the installer refuses to touch it; merge `con
 ### 4b. Claude Code
 - Equivalent CLI (stores the *expanded* token in `~/.claude.json`, so prefer `--wire`, which stores references): `claude mcp add --transport http jev "$JEV_MCP_URL" --header "Authorization: Bearer $JEV_MCP_TOKEN"`.
 - Tools show up as `mcp__jev__<tool>`. Restart Claude Code after wiring; verify with `/mcp`.
-- Hooks from `--wire`: SessionStart / SubagentStart / UserPromptSubmit (Honest Jev levels), `PreToolUse` on `Bash|Read|NotebookRead|Grep` (`jev-guard-hook.sh`: the deterministic rules run **locally first** through `hooks/jev-guard-local.mjs` (one `node` process, rules from `~/.local/share/honest-jev/jev-policy/server/src/kit`, no npm install needed), so a command they settle never touches the network; only a command they cannot settle goes to the Worker, and only if `JEV_MCP_URL`/`JEV_MCP_TOKEN` are set; fails open; `JEV_GUARD_MODE=shadow` logs only; `JEV_GUARD_LOCAL=off` restores send-everything-to-the-server), `PreToolUse` on `jev_classify` (`jev-classify-redact.js`), and Stop (`jev-stop-verify.js`, off until `JEV_STOP_GATE`/`stopGate` is set).
+- Hooks from `--wire`: `PreToolUse` on `Bash|Read|NotebookRead|Grep` (`jev-guard-hook.sh`: the deterministic rules run **locally** through `hooks/jev-guard-local.mjs` (one `node` process, rules from `~/.local/share/honest-jev/jev-policy/server/src/kit`, no npm install needed), so a command they settle never touches the network and **no server is needed**; `JEV_GUARD_MODE=shadow` logs only) and the same script on `PostToolUse` / `PostToolUseFailure` (it records `asked_ran` when an asked command ran). With `--experimental`: SessionStart / SubagentStart / UserPromptSubmit (Honest Jev levels), `PreToolUse` on `jev_classify` (`jev-classify-redact.js`), and Stop (`jev-stop-verify.js`, off until `JEV_STOP_GATE`/`stopGate` is set).
 
 ### 4c. Codex, Cursor and everything else (manual, generic)
 1. **Skills**: `./install.sh` already copied them to `~/.omp/agent/skills` / `~/.claude/skills`. Copy `skills/*/` (each a `SKILL.md`) to the host's skills directory if it has one (Codex: `~/.codex/skills/`; check the host's docs), or paste the `description` + body into its rules file (`.cursor/rules/`, `AGENTS.md`, ...).
@@ -147,11 +157,20 @@ If a config file isn't plain JSON, the installer refuses to touch it; merge `con
 4. Skip the hook unless the host has a pre-tool-call hook you can map `hooks/jev_guard_hook.py` onto (stdin JSON in, JSON decision out).
 
 ## Step 5: verify (required)
-Run the doctor. It reads `~/.config/jev/env` itself when the process has neither `JEV_MCP_URL` nor `JEV_MCP_TOKEN`, so loading the file first is not needed for it:
+Run the doctor. It reads `~/.config/jev/env` itself when the process has neither `JEV_MCP_URL` nor `JEV_MCP_TOKEN`, so loading the file first is not needed for it. It reads `JEV_GUARD_MODEL` from **its own environment**, so export it in the shell you run the doctor from if the agent runs with it:
 ```sh
 ./install.sh --doctor
 ```
-Expected: no `FAIL` line and exit code 0. With a server configured the doctor prints, in this order (real output of `bash install.sh --doctor` with a stub server):
+Expected: no `FAIL` line and exit code 0. **With the model path off (the default) and no server** the doctor prints (real output of `bash install.sh --doctor` in a scratch home):
+```
+ok   guard rules load locally (<share dir>/jev-policy/server/src/kit/guard.mjs)
+note no server configured (JEV_MCP_URL / JEV_MCP_TOKEN): the guard does not need one; the jev_* and kit_* MCP tools and JEV_GUARD_MODEL=on do
+note guard runs on local rules only (JEV_GUARD_MODEL is off, the default): no server is asked about commands and the rules fingerprint is not compared. A command the rules flag but cannot settle is allowed and logged as would_have=ask
+ok   omp hook jev-guard.ts is current (<omp dir>/hooks/pre/jev-guard.ts)
+ok   skills in <skills dir>
+ok   jev-call installed
+```
+With a server configured and the model path off, the doctor adds `ok   JEV_MCP_URL set`, `ok   JEV_MCP_TOKEN set`, `ok   /health`, `ok   unauthenticated call rejected (401)` and `ok   tools/list = 16 tools` (the MCP tools use the server) and still does not compare rules fingerprints. **With `JEV_GUARD_MODEL=on`** a server is expected, and the doctor prints, in this order (stub server):
 ```
 ok   guard rules load locally (<share dir>/jev-policy/server/src/kit/guard.mjs)
 ok   JEV_MCP_URL set
@@ -160,10 +179,11 @@ ok   /health
 ok   unauthenticated call rejected (401)
 ok   guard rules match the server's (fingerprint <12 hex>)
 ok   tools/list = 16 tools
+ok   omp hook jev-guard.ts is current (<omp dir>/hooks/pre/jev-guard.ts)
 ok   skills in <skills dir>
 ok   jev-call installed
 ```
-`<share dir>` and `<skills dir>` are placeholders for the real paths; with both hosts installed there is one `skills in …` line per host. The first line is the guard's local rules, which need only `node` or `bun`, no server. `guard rules match the server's` compares the rules fingerprint of this machine with the one the Worker reports; if they differ it is a `FAIL` (see Troubleshooting), and an older Worker that reports none gets a `note` instead. The doctor never prints the token.
+`<share dir>`, `<omp dir>` and `<skills dir>` are placeholders for the real paths; with both hosts installed there is one `skills in …` line per host, and the omp hook lines appear only when omp is wired (`jev-honest.ts` only with `--experimental`). The first line is the guard's local rules, which need only `node` or `bun`, no server. With the model path on, `guard rules match the server's` compares the rules fingerprint of this machine with the one the Worker reports; if they differ it is a `FAIL` (see Troubleshooting), and an older Worker that reports none gets a `note` instead. With the model path on and no server: `FAIL JEV_MCP_URL not set` and `FAIL JEV_MCP_TOKEN not set`. A URL without a token (or the reverse) is a `FAIL` either way. Rules that do not load are a `FAIL` and `note the guard is not checking commands` whatever the model setting. `JEV_GUARD_LOCAL=off` in the doctor's shell prints a note that the local rules are skipped. The doctor never prints the token.
 
 `install.sh` reads `~/.config/jev/env` too, and so do the guard hooks and `jev-call`, but only when the process has **neither** `JEV_MCP_URL` nor `JEV_MCP_TOKEN`: one value in the process and the other in the file are never combined (the doctor says `note a value in the process and a value in <path> are not combined, so the hooks do not use the file`). A value found only in the file is shown as `ok   JEV_MCP_URL set (from <path> only)` (same for the token), followed by:
 ```
@@ -174,7 +194,7 @@ So the guard reaches the server from that file alone; only the MCP entry needs t
 With omp wired, the doctor also compares `hooks/pre/jev-guard.ts` and `jev-honest.ts` (under `PI_CODING_AGENT_DIR`, default `~/.omp/agent`) with the installed release: `ok   omp hook <name> is current` or `FAIL omp hook <name> is stale (<path>); run jev-update or ./install.sh --wire` (for a symlinked hook: `FAIL omp hook <name> is stale (<path>, a symlink: jev-update leaves links alone; update the link target or run ./install.sh --wire)`). No line when the file is not there. `jev-update` refreshes an omp hook file that already exists; it never creates one (only `--wire` does), leaves a symlinked one alone, reports `hook  -> could not refresh <path>` for a copy that fails (read-only) and carries on, and omp must be restarted to load the new copy (`/reload-plugins` does not reload hooks).
 
 Then in the host (after restart/reload):
-1. List MCP tools (omp: `/mcp test jev`; Claude Code: `/mcp`). Expect **16**: 12 `jev_*` + `kit_guard_command`, `kit_size_dispatch`, `kit_verify_done`, `kit_decide`.
+1. List MCP tools (omp: `/mcp test jev`; Claude Code: `/mcp`), if you connected a server. Expect **16**: 12 `jev_*` + `kit_guard_command`, `kit_size_dispatch`, `kit_verify_done`, `kit_decide`.
 2. Call a cheap deterministic tool, which needs no model call:
    ```sh
    jev-call kit_guard_command '{"command":"ls","cwd":"/tmp"}'        # expect decision "allow"
@@ -185,6 +205,21 @@ Then in the host (after restart/reload):
 
 Finish with a short report to the user: host(s) detected, option used (A/B), files created or modified (with the `.jev-bak` backups), server URL (no token), doctor result.
 
+## Guard settings
+Environment variables for the agent process (set them where the agent starts). Defaults are the 0.4 behaviour; the effect column says what restores the 0.3.x one.
+
+| Variable | Default | Effect |
+|---|---|---|
+| `JEV_GUARD_MODEL` | off (only the word `on` turns it on) | `on`: a command the rules cannot settle goes to the Worker's `kit_guard_command`, and a local allow is checked against its rules fingerprint. Needs `JEV_MCP_URL` + `JEV_MCP_TOKEN`. This is the 0.3.x behaviour |
+| `JEV_GUARD_ASK_NO_UI` | `allow` | omp with no UI to answer an ask: `allow` runs the command (outcome `no_ui_allowed`); `block` stops it (outcome `no_ui`, the 0.3.x behaviour). Policy-gate asks and over-long-command asks always block |
+| `JEV_GUARD_MODE` | enforce | `shadow` logs what the guard would do and never blocks |
+| `JEV_GUARD_LOCAL` | on | `off` skips the local rules and sends every call to the server (the model path) |
+| `JEV_GUARD_LOCAL_TIMEOUT` | `1.5` (seconds, Claude Code) | time budget of the local rules; a miss allows the command unchecked (`local_rules_unavailable`) |
+| `JEV_STOP_GATE` | unset (off) | `on` (= `both`), `verify`, `honest`, `both`. The `strict` Honest Jev level no longer arms it. Experimental |
+| `JEV_LEDGER` | `~/.local/state/jev/ledger.jsonl` | absolute path of the decision ledger; `off` disables it |
+
+The rules judge a command up to 40,000 characters whole; a longer command asks (a block in headless omp). Details: [README, Guard hook](../README.md#guard-hook).
+
 ## Troubleshooting
 | Symptom | Cause / fix |
 |---|---|
@@ -194,13 +229,14 @@ Finish with a short report to the user: host(s) detected, option used (A/B), fil
 | 403 from Cloudflare with a custom script | Python's default urllib User-Agent is blocked; set another User-Agent. |
 | `npm run vendor` fails | Needs `git`, network, Node >= 22. `JEV_MCP_SRC=/path/to/jev-mcp npm run vendor` uses a local checkout. |
 | Jev tools fail, guard still works | No `AI_GATEWAY_API_KEY`/`TYPESAFE_API_KEY` on the Worker (the guard's deterministic rules need none; the hooks run them locally anyway). Set one with `wrangler secret put`. |
-| Hook blocks or slows every command | `JEV_GUARD_MODE=shadow` to log only; or remove the hook entry. The server path fails open on timeout (2 s). `JEV_GUARD_LOCAL=off` makes the hook send every call to the server instead of settling rule-decided commands locally. |
-| "no server is configured" (the guard says its local rules are unverified) | Neither the process nor `~/.config/jev/env` has an `https://` `JEV_MCP_URL` and a `JEV_MCP_TOKEN` (the file value must be single-quoted, the form `--save-env` writes). Commands the rules block or ask on are still judged locally. `./install.sh --doctor` shows whether the local rules load and whether each value came from the environment or only from the env file. |
-| "the rules on this machine differ from the server's" / "could not confirm that the rules on this machine match the server's" | The local rules are not byte-identical to the Worker's (or the Worker could not say). The guard did the safe thing: a command the local rules would allow was sent to the server to decide, and a local block or ask was kept. `./install.sh --doctor` prints both rules fingerprints (`FAIL guard rules differ from the server's (here ..., server ...)`). If the server is newer: `jev-update`, then restart the agent (omp keeps the rules it first loaded until it restarts). If this machine is newer: deploy the Worker (`cd server && npm run deploy`; the build regenerates the rules fingerprint, so a deploy of an edited working tree cannot report a stale one). "Could not confirm" with a note that the server did not report a fingerprint means an older Worker: deploy it first. |
-| "the server did not answer, so for the next minute commands the local rules would allow stand locally" | The Worker timed out, refused or reset the connection (or DNS/TLS failed) while the guard was verifying a local allow. For 60 s local allows stand with no server call (log rows: `fail_open`, `client_timeout` / `client_network`); local blocks and asks and unclear commands are unchanged. Check the URL and that the Worker is up (`curl -s <worker>/health`); a wrong or revoked token is a 401 and never opens this window (it shows as a prompt). Any successful call ends the window early. |
-| "the local rules could not run and no server is configured" | Nothing checked the commands: both the local rules and the server are off. Run `./install.sh --doctor`: `FAIL guard rules do not load locally` means no `node`/`bun` on the agent's PATH, or the rules were not installed (re-run `./install.sh`). Decision-log rows for this state have `fail_reason: local_rules_unavailable`. Fix the rules, or configure a server (export `JEV_MCP_URL` / `JEV_MCP_TOKEN` before launching the agent); `JEV_GUARD_LOCAL=off` is the choice to use only the server and says nothing. |
+| Hook blocks or slows every command | `JEV_GUARD_MODE=shadow` to log only; or remove the hook entry. With the model path on, the server path fails open on timeout (2 s). `JEV_GUARD_LOCAL=off` makes the hook send every call to the server instead of settling rule-decided commands locally. |
+| A command ran that the guard used to ask about | By design in 0.4: the converted asks are allowed and logged (`would_have: "ask"` in the ledger; `jev-report` counts them). Only the irreversible classes still ask. |
+| "no server is configured" (the guard says its local rules are unverified) | Only with `JEV_GUARD_MODEL=on`: neither the process nor `~/.config/jev/env` has an `https://` `JEV_MCP_URL` and a `JEV_MCP_TOKEN` (the file value must be single-quoted, the form `--save-env` writes). Commands the rules block or ask on are still judged locally. `./install.sh --doctor` shows whether the local rules load and whether each value came from the environment or only from the env file. With the model path off no server is needed and this notice never appears. |
+| "the rules on this machine differ from the server's" / "could not confirm that the rules on this machine match the server's" | Only with `JEV_GUARD_MODEL=on`. The local rules are not byte-identical to the Worker's (or the Worker could not say). The guard did the safe thing: a command the local rules would allow was sent to the server to decide, and a local block or ask was kept. `./install.sh --doctor` (run with `JEV_GUARD_MODEL=on` exported) prints both rules fingerprints (`FAIL guard rules differ from the server's (here ..., server ...)`). If the server is newer: `jev-update`, then restart the agent (omp keeps the rules it first loaded until it restarts). If this machine is newer: deploy the Worker (`cd server && npm run deploy`; the build regenerates the rules fingerprint, so a deploy of an edited working tree cannot report a stale one). "Could not confirm" with a note that the server did not report a fingerprint means an older Worker: deploy it first. |
+| "the server did not answer, so for the next minute commands the local rules would allow stand locally" | Only with `JEV_GUARD_MODEL=on`. The Worker timed out, refused or reset the connection (or DNS/TLS failed) while the guard was verifying a local allow. For 60 s local allows stand with no server call (log rows: `fail_open`, `client_timeout` / `client_network`); local blocks and asks and unclear commands are unchanged. Check the URL and that the Worker is up (`curl -s <worker>/health`); a wrong or revoked token is a 401 and never opens this window (it shows as a prompt). Any successful call ends the window early. |
+| "Jev guard · OFF: local rules failed to run; commands are unchecked" | Nothing checked the commands. Run `./install.sh --doctor`: `FAIL guard rules do not load locally` means no `node`/`bun` on the agent's PATH, or the rules were not installed (re-run `./install.sh`). Decision-log rows for this state have `fail_reason: local_rules_unavailable`. With `JEV_GUARD_MODEL=on` and a server configured the call falls through to the server instead. |
 | Skills not showing | Restart the agent or `/reload-plugins` (omp); check the skills dir for your host in Step 3. |
 | `refusing to edit ...: not plain JSON` | The file has comments or trailing commas. Merge `config/*.json` by hand. |
-| Undo | Restore the `*.jev-bak` files, remove `~/.omp/agent/skills/jev-*`, `~/.claude/skills/jev-*`, `fast-file-search`, `~/.omp/agent/hooks/pre/jev-guard.ts` + `jev-honest.ts` (copied, so no backup holds them), `~/.local/share/honest-jev`, `~/.local/src/honest-jev`, and `~/.local/bin/jev-call`, `jev-update`, `jev-report`, `jev-outcome`, `jev-policy`, `jev-policy-hook`. |
+| Undo | Restore the `*.jev-bak` files, remove `~/.omp/agent/skills/jev-*`, `~/.claude/skills/jev-*`, `fast-file-search`, `~/.omp/agent/hooks/pre/jev-guard.ts` (+ `jev-honest.ts` if you used `--experimental`; copied, so no backup holds them), `~/.local/share/honest-jev`, `~/.local/src/honest-jev`, and `~/.local/bin/jev-call`, `jev-update`, `jev-report`, `jev-outcome`, `jev-policy`, `jev-policy-hook`. |
 
 More detail: [README.md](../README.md). Licences and attribution: [NOTICE.md](../NOTICE.md).

@@ -3,24 +3,28 @@
 #   ./install.sh                # install for every agent whose config dir exists, else both
 #   ./install.sh --omp | --claude | --both
 #   ./install.sh --project DIR  # project scope: DIR/.omp/skills and DIR/.claude/skills instead of ~
-#   ./install.sh --wire         # ALSO merge the MCP entry + full hook set (Honest Jev + guard + redact + Stop) into the
-#                               # agent config. Backs up first. Token-free (writes ${JEV_MCP_URL}/${JEV_MCP_TOKEN} references only).
+#   ./install.sh --wire         # ALSO merge the MCP entry + the guard hooks (PreToolUse, and the PostToolUse/PostToolUseFailure pair that
+#                               # records whether an asked command ran) into the agent config. Backs up first. Token-free (writes
+#                               # ${JEV_MCP_URL}/${JEV_MCP_TOKEN} references only). Guard only: no Honest Jev, no redact hook, no Stop gate.
+#   ./install.sh --wire --experimental   # ALSO the experimental hooks: Honest Jev levels (+ omp jev-honest.ts), the jev_classify redact hook, the Stop gate
 #   ./install.sh --no-hook      # with --wire: skip all hooks
 #   ./install.sh --save-env     # write JEV_MCP_URL/JEV_MCP_TOKEN from the CURRENT environment to ~/.config/jev/env (0600)
-#   ./install.sh --doctor       # check env, /health, auth and tool count (EXPECTED_TOOLS below). Never prints the token.
+#   ./install.sh --doctor       # check the guard's local rules; with a server also /health, auth and tool count (EXPECTED_TOOLS below), and with
+#                               # JEV_GUARD_MODEL=on the rules fingerprint. Reads JEV_GUARD_MODEL from its own environment. Never prints the token.
 #   ./install.sh --yes          # accepted for scripted use; the installer never prompts
 # Default (no --wire): copies files only; never edits your MCP or settings files and never touches a token.
 set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-target=auto; project=""; wire=0; hook=1; doctor=0; saveenv=0; argc=0
+target=auto; project=""; wire=0; exper=0; hook=1; doctor=0; saveenv=0; argc=0
 for a in "$@"; do case "$a" in -y|--yes|--non-interactive) ;; *) argc=$((argc+1));; esac; done
 while [ $# -gt 0 ]; do case "$1" in
   --omp) target=omp;; --claude) target=claude;; --both) target=both;;
   --project) [ $# -ge 2 ] || { echo "--project needs DIR" >&2; exit 2; }; project="$2"; shift;;
-  --wire) wire=1;; --no-hook) hook=0;; --doctor) doctor=1;; --save-env) saveenv=1;; -y|--yes|--non-interactive) :;;
-  -h|--help) sed -n 2,14p "$0"; exit 0;;
+  --wire) wire=1;; --experimental) exper=1;; --no-hook) hook=0;; --doctor) doctor=1;; --save-env) saveenv=1;; -y|--yes|--non-interactive) :;;
+  -h|--help) sed -n 2,15p "$0"; exit 0;;
   *) echo "unknown arg $1" >&2; exit 2;; esac; shift; done
 if { [ "$saveenv" = 1 ] || [ "$doctor" = 1 ]; } && [ "$argc" -gt 1 ]; then echo "--save-env and --doctor run alone; do not combine them with other flags" >&2; exit 2; fi
+if [ "$exper" = 1 ] && [ "$wire" = 0 ]; then echo "--experimental needs --wire (it adds the experimental hooks to what --wire merges)" >&2; exit 2; fi
 envfile="$HOME/.config/jev/env"; bin="$HOME/.local/bin"
 # config dirs, same overrides the runtime honours: CLAUDE_CONFIG_DIR (default ~/.claude), PI_CODING_AGENT_DIR (default ~/.omp/agent).
 # Claude Code keeps the user MCP file at $CLAUDE_CONFIG_DIR/.claude.json when that is set, else ~/.claude.json.
@@ -60,6 +64,12 @@ if [ "$doctor" = 1 ]; then
   fi
   url_https=0
   case "${JEV_MCP_URL:-}" in https://*) url_https=1;; esac
+  # The model path (the Worker judges what the rules cannot settle, and a local allow is checked against its rules fingerprint) is off
+  # unless JEV_GUARD_MODEL=on, so the guard needs no server. JEV_GUARD_LOCAL=off skips the local rules altogether. The doctor reads both
+  # variables from ITS OWN environment: export them here as you do for the agent.
+  lc_trim() { local v=$1; v=${v#"${v%%[![:space:]]*}"}; v=${v%"${v##*[![:space:]]}"}; printf '%s' "$v" | tr '[:upper:]' '[:lower:]'; }
+  model_on=0; [ "$(lc_trim "${JEV_GUARD_MODEL:-}")" = on ] && model_on=1
+  local_off=0; [ "$(lc_trim "${JEV_GUARD_LOCAL:-}")" = off ] && local_off=1
   # shellcheck disable=SC2015
   fail=0; ok() { echo "ok   $*"; }; bad() { echo "FAIL $*"; fail=1; }
   # the guard's local rules (hooks/jev-guard-local.mjs): the installed copy first, else this checkout. First line on purpose: it is the part
@@ -70,13 +80,17 @@ if [ "$doctor" = 1 ]; then
   if [ -z "$rt" ]; then bad "guard rules do not load locally: no node or bun on PATH"
   elif rp=$("$rt" "$runner" --check 2>/dev/null); then ok "guard rules load locally ($rp)"; rules_ok=1
   else bad "guard rules do not load locally (runner: $runner)"; fi
-  if [ -z "${JEV_MCP_URL:-}" ]; then bad "JEV_MCP_URL not set"
-  elif [ "$url_https" = 0 ]; then bad "JEV_MCP_URL is not an https:// URL; the hooks refuse any other scheme, so they never reach the server"
-  elif [ "$url_file_only" = 1 ]; then ok "JEV_MCP_URL set (from $envfile only)"
-  else ok "JEV_MCP_URL set"; fi
-  if [ -z "${JEV_MCP_TOKEN:-}" ]; then bad "JEV_MCP_TOKEN not set"
-  elif [ "$tok_file_only" = 1 ]; then ok "JEV_MCP_TOKEN set (from $envfile only)"
-  else ok "JEV_MCP_TOKEN set"; fi
+  if [ "$model_on" = 0 ] && [ -z "${JEV_MCP_URL:-}" ] && [ -z "${JEV_MCP_TOKEN:-}" ]; then
+    echo "note no server configured (JEV_MCP_URL / JEV_MCP_TOKEN): the guard does not need one; the jev_* and kit_* MCP tools and JEV_GUARD_MODEL=on do"
+  else
+    if [ -z "${JEV_MCP_URL:-}" ]; then bad "JEV_MCP_URL not set"
+    elif [ "$url_https" = 0 ]; then bad "JEV_MCP_URL is not an https:// URL; the hooks refuse any other scheme, so they never reach the server"
+    elif [ "$url_file_only" = 1 ]; then ok "JEV_MCP_URL set (from $envfile only)"
+    else ok "JEV_MCP_URL set"; fi
+    if [ -z "${JEV_MCP_TOKEN:-}" ]; then bad "JEV_MCP_TOKEN not set"
+    elif [ "$tok_file_only" = 1 ]; then ok "JEV_MCP_TOKEN set (from $envfile only)"
+    else ok "JEV_MCP_TOKEN set"; fi
+  fi
   if [ "$url_file_only" = 1 ] || [ "$tok_file_only" = 1 ]; then
     echo "note the guard hooks and jev-call read $envfile themselves. An MCP entry that uses \${JEV_MCP_URL} / \${JEV_MCP_TOKEN} still needs those variables in the agent process"
   fi
@@ -86,7 +100,12 @@ if [ "$doctor" = 1 ]; then
   # Both from the process, or both from the file. A mix is not a server the hooks will call.
   hooks_see_server=0
   if [ "$url_file_only" = "$tok_file_only" ] && [ -n "${JEV_MCP_URL:-}" ] && [ -n "${JEV_MCP_TOKEN:-}" ] && [ "$url_https" = 1 ]; then hooks_see_server=1; fi
-  if [ "$hooks_see_server" = 1 ]; then
+  if [ "$local_off" = 1 ]; then
+    echo "note JEV_GUARD_LOCAL=off here: the local rules are skipped; with a server configured every command is sent to it (the model path), and with none nothing judges commands"
+  elif [ "$model_on" = 0 ]; then
+    if [ "$rules_ok" = 1 ]; then echo "note guard runs on local rules only (JEV_GUARD_MODEL is off, the default): no server is asked about commands and the rules fingerprint is not compared. A command the rules flag but cannot settle is allowed and logged as would_have=ask"
+    else echo "note the guard is not checking commands: the local rules do not load (JEV_GUARD_MODEL is off, so no server checks them either)"; fi
+  elif [ "$hooks_see_server" = 1 ]; then
     [ "$rules_ok" = 1 ] || echo "note the local rules do not load; every command is sent to the server"
   elif [ "$rules_ok" = 1 ]; then echo "note guard runs on local rules only, not checked against any server; unclear commands are allowed without a model check"
   else echo "note the guard is not checking commands: the local rules do not load and no server is configured"; fi
@@ -97,9 +116,9 @@ if [ "$doctor" = 1 ]; then
     [ "$code" = 401 ] && ok "unauthenticated call rejected (401)" || bad "unauthenticated call returned $code (want 401)"
     # the token reaches curl through a config on stdin, never argv (argv is visible in ps and /proc)
     tokcfg=${JEV_MCP_TOKEN//\\/\\\\}; tokcfg=${tokcfg//\"/\\\"}
-    # the rules on this machine against the rules the Worker runs: the guard trusts a local allow only when their fingerprints are identical
-    # (the Worker reports its own in a header of an authenticated GET /health; the token travels in the curl config on stdin, never argv)
-    if [ "$rules_ok" = 1 ]; then
+    # the rules on this machine against the rules the Worker runs: with the model path on, the guard trusts a local allow only when their fingerprints
+    # are identical (the Worker reports its own in a header of an authenticated GET /health; the token travels in the curl config on stdin, never argv)
+    if [ "$rules_ok" = 1 ] && [ "$model_on" = 1 ] && [ "$local_off" = 0 ]; then
       lfp=$("$rt" "$runner" --fingerprint 2>/dev/null || true)
       sfp=$(curl -s -m 10 -D - -o /dev/null --config - "$base/health" <<<"header = \"authorization: Bearer $tokcfg\"" 2>/dev/null \
         | tr -d '\r' | awk -F': *' 'tolower($1)=="x-jev-rules-fingerprint"{print tolower($2); exit}' || true)
@@ -202,11 +221,21 @@ fi
 if [ "$target" = claude ] || [ "$target" = both ]; then
   if [ -n "$project" ]; then copy_skills "$project/.claude/skills"; else copy_skills "$claude_dir/skills"; fi
 fi
-merge_json() { # merge_json FILE KIND  (kind: mcp | claude-hook | paths-claude | paths-any). Merges, keeps everything else; no-op when nothing changes.
+merge_json() { # merge_json FILE KIND [TEMPLATE...]  (kind: mcp | claude-hook | paths-claude | paths-any). Merges, keeps everything else; no-op when nothing changes.
   # paths-claude / paths-any only move hook and config paths from the pre-rename install dir to the current one (never create a file).
-  python3 - "$1" "$2" "$HOME" "$here/config/claude-settings-hook.json" <<'PY'
+  python3 - "$1" "$2" "$HOME" "${@:3}" <<'PY'
 import json, os, re, shutil, sys, tempfile, time
-path, kind, home, tpl_path = sys.argv[1:5]
+path, kind, home = sys.argv[1:4]
+tpl_paths = sys.argv[4:]  # hook templates (claude-hook only), merged in order
+def load_template():
+    out = {}
+    for tp in tpl_paths:
+        evs = json.load(open(tp)).get("hooks", {})
+        if not isinstance(evs, dict): sys.exit(f"{tp}: hooks is not a JSON object")
+        for ev, entries in evs.items():
+            if not isinstance(entries, list): sys.exit(f"{tp}: hooks.{ev} is not a JSON array")
+            out.setdefault(ev, []).extend(entries)
+    return out
 if kind in ("paths-claude", "paths-any") and not os.path.exists(path): sys.exit(0)
 # every spelling a hook command or config value uses for the old install dir; the next character must end the path, so
 # jev-agent-skills-extra is not ours
@@ -259,8 +288,7 @@ if os.path.exists(path):
         hk = d.get("hooks", {})
         if not isinstance(hk, dict): sys.exit(f"refusing to edit {path}: hooks is not a JSON object; merge by hand")
         # every event the template will write into must already be a proper list-of-entries if present
-        tpl_events = json.load(open(tpl_path)).get("hooks", {})
-        if not isinstance(tpl_events, dict): sys.exit(f"{tpl_path}: hooks is not a JSON object")
+        tpl_events = load_template()
         for ev in tpl_events:
             arr = hk.get(ev, [])
             if ev in hk and not isinstance(arr, list):
@@ -275,22 +303,21 @@ elif kind == "mcp":
         "headers": {"Authorization": "Bearer ${JEV_MCP_TOKEN}"}}
 else:
     migrate_hooks(d)  # first, so an old-path entry is recognised as ours below and is not added a second time
-    # full hook set from the shipped template (Honest Jev levels + guard + classify redact + Stop).
+    # the hook templates the caller named (the guard set; plus the experimental set with --experimental).
     # Commands are matched after expanding $HOME/${HOME}/~ so a prior settings-file merge that left
     # "$HOME/..." and a prior --wire that wrote the absolute path are the same entry (no duplicate).
-    tpl = json.load(open(tpl_path))
+    tpl_hooks = load_template()
     def expand(cmd):
         return cmd.replace("${HOME}", home).replace("$HOME", home)
     def norm(cmd):
         return expand(cmd).replace("~", home) if isinstance(cmd, str) else cmd
     hooks = d.setdefault("hooks", {})
-    for ev, entries in tpl.get("hooks", {}).items():
-        if not isinstance(entries, list): sys.exit(f"{tpl_path}: hooks.{ev} is not a JSON array")
+    for ev, entries in tpl_hooks.items():
         arr = hooks.setdefault(ev, [])
         for raw in entries:
             entry = json.loads(json.dumps(raw))  # deep copy so expand does not mutate the template on disk
             if not isinstance(entry, dict) or not isinstance(entry.get("hooks"), list):
-                sys.exit(f"{tpl_path}: hooks.{ev} entry is not an object with a hooks list")
+                sys.exit(f"hooks.{ev} entry is not an object with a hooks list")
             for h in entry["hooks"]:
                 if isinstance(h.get("command"), str): h["command"] = expand(h["command"])
             wanted = {norm(h.get("command")) for h in entry["hooks"] if isinstance(h.get("command"), str)}
@@ -340,31 +367,39 @@ if [ "$wire" = 1 ]; then
     for f in settings.json config.json; do merge_json "$ocfg/$f" paths-any; done  # old install-dir paths in omp's own JSON config
     merge_json "$ocfg/mcp.json" paths-any
     merge_json "$ocfg/mcp.json" mcp; hd="$ocfg/hooks/pre"
-    [ "$hook" = 1 ] && { mkdir -p "$hd"; cp "$share/hooks/omp/jev-guard.ts" "$hd/jev-guard.ts"; cp "$share/hooks/omp/jev-honest.ts" "$hd/jev-honest.ts"; echo "hook  -> $hd/jev-guard.ts + jev-honest.ts"; }
+    if [ "$hook" = 1 ]; then
+      mkdir -p "$hd"; cp "$share/hooks/omp/jev-guard.ts" "$hd/jev-guard.ts"
+      if [ "$exper" = 1 ]; then cp "$share/hooks/omp/jev-honest.ts" "$hd/jev-honest.ts"; echo "hook  -> $hd/jev-guard.ts + jev-honest.ts (experimental)"; else echo "hook  -> $hd/jev-guard.ts"; fi
+    fi
   fi
   if [ "$target" = claude ] || [ "$target" = both ]; then
     # user scope: top-level mcpServers in $claude_json (Claude Code expands ${VAR} there); project scope: DIR/.mcp.json
     if [ -n "$project" ]; then merge_json "$project/.mcp.json" mcp; else merge_json "$claude_json" mcp; fi
     if [ -n "$project" ]; then cdir="$project/.claude"; else cdir="$claude_dir"; fi
     for f in settings.json settings.local.json; do merge_json "$cdir/$f" paths-claude; done  # every hook event, not only the guard
-    if [ "$hook" = 1 ]; then merge_json "$cdir/settings.json" claude-hook; fi
+    if [ "$hook" = 1 ]; then
+      if [ "$exper" = 1 ]; then merge_json "$cdir/settings.json" claude-hook "$here/config/claude-settings-hook.json" "$here/config/claude-settings-experimental.json"
+      else merge_json "$cdir/settings.json" claude-hook "$here/config/claude-settings-hook.json"; fi
+    fi
   fi
   echo "wired. Config holds only \${JEV_MCP_URL}/\${JEV_MCP_TOKEN} references: export them for the agent process (see --save-env)."
 fi
 echo "hooks  -> $share/hooks   (Claude: honest/*.js + jev-guard-hook.sh; omp: omp/jev-honest.ts + omp/jev-guard.ts)"
 echo "helper -> $bin/jev-call  (make sure $bin is on PATH)"
 echo "update -> $bin/jev-update  (re-pull the latest release; --check to compare; --timer for weekly auto-sync)"
-if [ "$wire" = 1 ]; then echo; echo "Remaining: set JEV_MCP_URL/JEV_MCP_TOKEN, restart the agent, run ./install.sh --doctor"; exit 0; fi
+if [ "$wire" = 1 ]; then echo; echo "Remaining: restart the agent, run ./install.sh --doctor. The guard needs no server; set JEV_MCP_URL/JEV_MCP_TOKEN only for the MCP tools (or JEV_GUARD_MODEL=on)"; exit 0; fi
 cat <<MSG
 
 Next (nothing below was done for you; re-run with --wire to do steps 2-3 automatically):
- 1. export JEV_MCP_URL=https://<your-worker>.workers.dev/mcp  and  JEV_MCP_TOKEN=...
+ 1. Optional, only for the MCP tools (jev_*, kit_*) or JEV_GUARD_MODEL=on; the guard itself needs no server:
+    export JEV_MCP_URL=https://<your-worker>.workers.dev/mcp  and  JEV_MCP_TOKEN=...
     (keep them in a 0600 env file, never in git; deploy your own worker from server/ first)
  2. Add the MCP server: see config/omp-mcp.json (-> ~/.omp/agent/mcp.json or .omp/mcp.json)
     or config/claude-mcp.json (-> .mcp.json), or:
       claude mcp add --transport http jev "\$JEV_MCP_URL" --header "Authorization: Bearer \$JEV_MCP_TOKEN"
- 3. Hooks (Honest Jev levels + guard + classify redact + Stop): re-run with --wire, or for Claude Code install the plugin
-      (/plugin marketplace add bitskc/honest-jev), not both: they would register every hook twice. Statusline badge is still
+ 3. Hooks (the guard: PreToolUse + the outcome pair): re-run with --wire, or for Claude Code install the plugin
+      (/plugin marketplace add bitskc/honest-jev), not both: they would register every hook twice. The experimental hooks
+      (Honest Jev levels, jev_classify redact, Stop gate) need --wire --experimental. Statusline badge is still
       manual for settings-file installs; see README.
- 4. Restart the agent (omp: restart omp to load the hooks; /reload-plugins does not reload them. Then /mcp list, /mcp test jev), then: /honest-jev standard
+ 4. Restart the agent (omp: restart omp to load the hooks; /reload-plugins does not reload them. Then /mcp list, /mcp test jev), then: ./install.sh --doctor
 MSG

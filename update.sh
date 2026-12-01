@@ -8,6 +8,7 @@
 #   ./update.sh --timer         # also install a systemd user timer that runs this weekly
 # Pinning: the release tag is resolved to its commit SHA through the GitHub API and the archive is fetched by SHA,
 # so a moved tag or a push to main cannot change what gets installed. JEV_REF=main (or any ref) opts out of pinning.
+# It never passes --wire or --experimental: an update enables no hook that is not already wired, and only refreshes omp hook copies that already exist.
 set -euo pipefail
 repo="${JEV_REPO:-bitskc/honest-jev}"; ref="${JEV_REF:-}"
 args=(); timer=0; check=0
@@ -15,7 +16,7 @@ while [ $# -gt 0 ]; do case "$1" in
   --omp|--claude|--both) args+=("$1");;
   --project) [ $# -ge 2 ] || { echo "--project needs DIR" >&2; exit 2; }; p="$2"; case "$p" in /*) ;; *) p="$PWD/$p";; esac; args+=("$1" "$p"); shift;;
   --ref) [ $# -ge 2 ] || { echo "--ref needs REF" >&2; exit 2; }; ref="$2"; shift;;
-  --timer) timer=1;; --check) check=1;; -h|--help) sed -n 2,10p "$0"; exit 0;;
+  --timer) timer=1;; --check) check=1;; -h|--help) sed -n 2,11p "$0"; exit 0;;
   *) echo "unknown arg $1" >&2; exit 2;; esac; shift; done
 [ "$check" = 1 ] && [ "$timer" = 1 ] && { echo "--check and --timer are mutually exclusive" >&2; exit 2; }
 

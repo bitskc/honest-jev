@@ -5,6 +5,8 @@ description: Use the jev-mcp jev_classify and jev_decide tools to categorize man
 
 # jev-classify (jev_classify and jev_decide)
 
+> **Experimental.** Opt-in; outside the guard's default wiring (see README).
+
 Jev is a small, fast, probabilistic decision model. It returns **calibrated probabilities over a closed set of answers**, so you can automate the confident cases and route the rest to a human. It is for bounded judgement over supplied text, not for open-ended reasoning, research, or code.
 
 Tools on the `jev` MCP server (Claude Code: `mcp__jev__jev_classify`, `mcp__jev__jev_decide`). Shell fallback: `jev-call <tool> '<json>'`.

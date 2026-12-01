@@ -26,11 +26,14 @@ export function registerKitTools(server, getEnv, opts = {}) {
     description:
       "PreToolUse-style guard ported from jev-kit's airlock (MIT). A deterministic code prefilter runs first and decides most calls " +
       "without any model call: `rm -rf ~`, `cat .env`, `echo $API_KEY`, `sudo` outside a named package install and staging a secret " +
-      "return block; force pushes, `reset --hard`, `DROP TABLE`, `curl | sh` return ask; plain commands such as `ls` return allow. " +
+      "return block; a force push to `main` (or to a ref it cannot prove), `DROP TABLE` piped into a database, `terraform destroy` and " +
+      "`curl -X DELETE` to a non-local URL return ask; plain commands such as `ls` return allow, and so do the commands the rules no longer ask " +
+      "about (`reset --hard`, `curl | sh`, `git branch -D`): their reply carries `would_have: \"ask\"`. " +
       "Only calls the prefilter cannot settle (a reader aimed at a path that merely might hold secrets, or a command that reaches outside " +
       "the working tree: outside writes, uploads, publishes, DB writes, service control, wildcard file ops) go to one Jev question. " +
       "For those, a Jev risk score P(moderate-or-worse) >= ask_at (default 0.65) returns ask. `user_request` (the user's own words) " +
       "can only soften an ask to allow, never tighten. If Jev is unavailable the guard fails open (allow) and says so in `notes`/`jev`. " +
+      "The agent hooks run these rules locally and call this tool for a model judgment only with JEV_GUARD_MODEL=on (off by default). " +
       "Output: decision allow|ask|block, score 0..1, reason, rule, label (plain rule name), suggestion.",
     inputSchema: ledgerStrict({
       tool: z.enum(["Bash", "PowerShell", "Read", "NotebookRead"]).optional().describe("Which tool call is being guarded. Default Bash."),

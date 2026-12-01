@@ -70,11 +70,11 @@ Standing checks arrive as a `## Rules` section. Before a claim a rule covers, an
 
 ## Boundaries
 
-Honest Jev governs what you claim, not what you build; it never replaces tests, `kit_verify_done` or review. Only the opt-in Stop gate (`JEV_STOP_GATE`, automatic at **strict**) forces the calls above.
+Honest Jev governs what you claim, not what you build; it never replaces tests, `kit_verify_done` or review. Only the opt-in Stop gate (`JEV_STOP_GATE=on|verify|honest|both`; `strict` does not arm it) forces the calls above.
 
 <!-- inject:end -->
 
-Everything above this line is what the hooks inject (the level table filtered to the active level, then the `## Rules` section). Everything below is reference for people and for the on-demand skill load; it is not injected.
+**Experimental.** Opt-in; outside the guard's default wiring: `install.sh --wire` wires only the command guard, and the hooks for this skill need `--wire --experimental` (see the README). Everything above this line is what the hooks inject (the level table filtered to the active level, then the `## Rules` section). Everything below is reference for people and for the on-demand skill load; it is not injected.
 
 ## Why the check is worded this way
 
@@ -112,10 +112,10 @@ User-authored standing checks, injected at every level except off as a `## Rules
 1. **Redact** any EVIDENCE that could contain secrets (tokens, `.env` tails, connection strings, key material) before it enters a classify item — use the same patterns as the Stop gate / never paste raw secret-bearing output.
 2. **Refuse** otherwise: if evidence cannot be shown without secrets, drop the item and treat the claim as **not verified** (do not call classify with the raw text).
 
-At **strict**, this is mandatory on every substantive reply. Prefer the Stop gate (`JEV_STOP_GATE=honest|both`, or automatic at strict) so redaction is enforced in code rather than relying on prose alone.
+At **strict**, this is mandatory on every substantive reply. Prefer the Stop gate (`JEV_STOP_GATE=honest|both`, or `on`, which means `both`; `strict` does not arm it) so redaction is enforced in code rather than relying on prose alone.
 
 The redact step is also enforced by a Claude Code `PreToolUse` hook (`hooks/jev-classify-redact.js`) on `jev_classify` calls. That hook is Claude Code only: it returns the redacted call as `hookSpecificOutput.updatedInput` and prints nothing when there is nothing to change. omp sessions get no such hook, so redact by hand there. In Claude Code's auto mode a call whose input a hook changed can be denied once and retried ("a hook changed this call's input after auto mode reviewed it").
 
 ## Boundaries in detail
 
-Honest Jev governs what you claim, not what you build or how you talk. It never replaces tests, `kit_verify_done`, or a code review; it stops the sentence that outruns them. This skill is prose-only: nothing forces the `jev_classify` / `kit_verify_done` calls above to actually happen. `hooks/jev-stop-verify.js` is an opt-in `Stop` hook (`JEV_STOP_GATE=honest|verify|both`, or automatic at **strict**) that makes those same calls itself from the real transcript if you don't — see the README's "Stop gate" section.
+Honest Jev governs what you claim, not what you build or how you talk. It never replaces tests, `kit_verify_done`, or a code review; it stops the sentence that outruns them. This skill is prose-only: nothing forces the `jev_classify` / `kit_verify_done` calls above to actually happen. `hooks/jev-stop-verify.js` is an opt-in `Stop` hook (`JEV_STOP_GATE=on|verify|honest|both`, `on` = `both`; `strict` does not arm it) that makes those same calls itself from the real transcript if you don't — see the README's "Stop gate" section.

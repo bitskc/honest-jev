@@ -254,7 +254,22 @@ n = readme.count(claim)
 print("True" if n == 2 and readme.count("Bash/Read") == n else "False (claim count=%d, Bash/Read count=%d, claim=%r)" % (n, readme.count("Bash/Read"), claim))
 ' "$root")
 ok "$readme_matches" "True" "README: guard-coverage claim appears exactly twice; no stale partial matcher claim"
+# the 0.4 docs say what 0.4 does: none of the old defaults is claimed, and the upgrade section names a switch for each change (shrink plan 4, PR-3)
+stale_hits() { grep -c -- "$1" "$root/README.md" "$root/docs/INSTALL-AGENT.md" "$root/docs/TOOLS.md" "$root"/skills/*/SKILL.md "$root/install.sh" | awk -F: '{n+=$2} END{print n+0}'; }
+ok "$(stale_hits 'auto-engages whenever the active Honest Jev level is')" 0 "docs: the strict-level Stop gate auto-engage is no longer claimed"
+ok "$(stale_hits 'automatic at \*\*strict\*\*\|automatic at strict\|or automatic at strict')" 0 "docs: no skill or doc says the Stop gate is automatic at strict"
+ok "$(stale_hits 'with no UI .ask. becomes a block unless')" 0 "docs: a guard ask with no UI is not said to resolve to block"
+ok "$(stale_hits 'force pushes, `reset --hard`, `DROP TABLE`, `curl | sh` return ask')" 0 "docs: the kit_guard_command description does not call reset --hard / curl | sh asks"
+ok "$(grep -c '^### Upgrading to 0.4$' "$root/README.md")" 1 "README: one 'Upgrading to 0.4' section"
+for sw in 'JEV_GUARD_MODEL=on' 'JEV_GUARD_ASK_NO_UI=block' 'install.sh --wire --experimental' 'JEV_STOP_GATE=honest'; do
+  ok "$([ "$(sed -n '/^### Upgrading to 0.4$/,/^## Configure the client$/p' "$root/README.md" | grep -c -F -- "$sw")" -ge 1 ] && echo named)" named "README upgrade section: names the switch $sw"
+done
+ok "$(grep -c 'JEV_GUARD_MODEL' "$root/docs/INSTALL-AGENT.md" | awk '{print ($1 > 3) ? "many" : "few"}')" many "INSTALL-AGENT: documents JEV_GUARD_MODEL"
+ok "$(grep -c 'These are allows, not asks' "$root/skills/jev-command-guard/SKILL.md")" 1 "jev-command-guard skill: converted and flagged rows are called allows, not asks"
 
+# The doctor tests from here to the "bearer token never in curl argv" test describe the MODEL path (JEV_GUARD_MODEL=on): a server is
+# expected, the local rules are compared with its rules, and a missing server is a failure. The model-off default has its own tests after them.
+export JEV_GUARD_MODEL=on
 # ── --save-env / --doctor: env file is data, never executed ─────────────────────
 envH="$tmp/envhome"; mkdir -p "$envH"; pwn="$tmp/pwned-env"
 tok='tok$(touch PWN)`touch PWN` "q" it'"'"'s   sp ace\n$HOME'; tok=${tok//PWN/$pwn}
@@ -370,19 +385,83 @@ argTok='SECRET-argv-7f3a9c'
 HOME=$argH ARGV_LOG="$argLog" JEV_MCP_URL=https://x.example/mcp JEV_MCP_TOKEN="$argTok" PATH="$argvd:$PATH" bash "$root/install.sh" --doctor >/dev/null 2>&1 || true
 ok "$([ -s "$argLog" ] && echo called)" called "doctor: curl stub invoked (test is not vacuous)"
 ok "$(grep -c "$argTok" "$argLog" || true)" 0 "doctor: bearer token never appears in curl argv"
+unset JEV_GUARD_MODEL
+# ── --doctor with the model path off (the default): the guard needs no server (shrink plan 2, PR-3) ──
+n_off="note guard runs on local rules only (JEV_GUARD_MODEL is off, the default): no server is asked about commands and the rules fingerprint is not compared. A command the rules flag but cannot settle is allowed and logged as would_have=ask"
+n_nosrv="note no server configured (JEV_MCP_URL / JEV_MCP_TOKEN): the guard does not need one; the jev_* and kit_* MCP tools and JEV_GUARD_MODEL=on do"
+n_off_none="note the guard is not checking commands: the local rules do not load (JEV_GUARD_MODEL is off, so no server checks them either)"
+n_loff="note JEV_GUARD_LOCAL=off here: the local rules are skipped; with a server configured every command is sent to it (the model path), and with none nothing judges commands"
+doc_off_log="$tmp/doc-off-http.log"
+doc_off=$(HOME=$H HTTP_LOG="$doc_off_log" env -u JEV_MCP_URL -u JEV_MCP_TOKEN -u JEV_GUARD_MODEL -u JEV_GUARD_LOCAL PATH="$httpstub:$PATH" bash "$root/install.sh" --doctor 2>&1); rc=$?
+ok "$rc" 0 "doctor, model off (the default), no server: exit 0 (an install with the model path off is not failed for lacking a server)"
+ok "$(printf '%s\n' "$doc_off" | grep -c '^FAIL')" 0 "doctor, model off, no server: no FAIL line"
+ok "$(printf '%s\n' "$doc_off" | head -1 | grep -c '^ok   guard rules load locally')" 1 "doctor, model off, no server: the local rules line still leads"
+ok "$(notes_of "$doc_off")" "$(printf '%s\n%s' "$n_nosrv" "$n_off")" "doctor, model off, no server: says no server is configured and the guard runs on local rules only"
+ok "$([ -e "$doc_off_log" ] && echo called || echo none)" none "doctor, model off, no server: nothing is contacted (no /health, no fingerprint)"
+doc_ban=$(HOME=$H env -u JEV_MCP_URL -u JEV_MCP_TOKEN -u JEV_GUARD_LOCAL JEV_GUARD_MODEL=banana PATH="$stub:$PATH" bash "$root/install.sh" --doctor 2>&1); rc=$?
+ok "$rc" 0 "doctor: JEV_GUARD_MODEL=banana is off (only the word on turns the model path on)"
+doc_on=$(HOME=$H env -u JEV_MCP_URL -u JEV_MCP_TOKEN -u JEV_GUARD_LOCAL JEV_GUARD_MODEL=' On ' PATH="$stub:$PATH" bash "$root/install.sh" --doctor 2>&1); rc=$?
+ok "$rc" 1 "doctor, JEV_GUARD_MODEL=on (trimmed, any case), no server: exit 1"
+ok "$(printf '%s\n' "$doc_on" | grep -c '^FAIL JEV_MCP_URL not set$')" 1 "doctor, model on, no server: the missing URL is a FAIL"
+ok "$(notes_of "$doc_on")" "$n_local" "doctor, model on, no server: the model-path note, unclear commands are allowed without a model check"
+doc_broken_off=$(HOME=$brokenH env -u JEV_MCP_URL -u JEV_MCP_TOKEN -u JEV_GUARD_MODEL -u JEV_GUARD_LOCAL PATH="$stub:$PATH" bash "$root/install.sh" --doctor 2>&1); rc=$?
+ok "$rc" 1 "doctor, model off, rules do not load: exit 1 (a guard that does not run is a failure with or without a server)"
+ok "$(notes_of "$doc_broken_off")" "$(printf '%s\n%s' "$n_nosrv" "$n_off_none")" "doctor, model off, rules do not load + no server: says the guard is not checking commands"
+doc_broken_srv_off=$(HOME=$brokenH env -u JEV_GUARD_MODEL -u JEV_GUARD_LOCAL JEV_MCP_URL=https://x.example/mcp JEV_MCP_TOKEN=t PATH="$stub:$PATH" bash "$root/install.sh" --doctor 2>&1)
+ok "$(notes_of "$doc_broken_srv_off")" "$n_off_none" "doctor, model off, rules do not load + a server: not 'every command is sent to the server' (the model path is off)"
+doc_half_off=$(HOME=$H env -u JEV_MCP_TOKEN -u JEV_GUARD_MODEL -u JEV_GUARD_LOCAL JEV_MCP_URL=https://x.example/mcp PATH="$stub:$PATH" bash "$root/install.sh" --doctor 2>&1); rc=$?
+ok "$rc" 1 "doctor, model off, URL without a token: still exit 1 (half a server is a mistake)"
+ok "$(printf '%s\n' "$doc_half_off" | grep -c '^FAIL JEV_MCP_TOKEN not set$')" 1 "doctor, model off, URL without a token: the missing token is a FAIL"
+doc_loff=$(HOME=$H env -u JEV_MCP_URL -u JEV_MCP_TOKEN -u JEV_GUARD_MODEL JEV_GUARD_LOCAL=off PATH="$stub:$PATH" bash "$root/install.sh" --doctor 2>&1); rc=$?
+ok "$(notes_of "$doc_loff")" "$(printf '%s\n%s' "$n_nosrv" "$n_loff")" "doctor: JEV_GUARD_LOCAL=off says the local rules are skipped (and not 'local rules only')"
 
-# ── --wire (claude): full hook set from the shipped template; dedupe; --no-hook ─
+# ── --wire (claude): guard only by default; --experimental adds Honest Jev, the redact hook and the Stop gate (shrink plan 2, PR-3) ──
+goH="$tmp/guardonlyhome"; mkdir -p "$goH"
+HOME=$goH bash "$root/install.sh" --claude --wire >/dev/null 2>&1
+HOME=$goH bash "$root/install.sh" --claude --wire >/dev/null 2>&1
+gos="$goH/.claude/settings.json"; guard_cmd="$goH/.local/share/honest-jev/hooks/jev-guard-hook.sh"
+ok "$(python3 -c 'import json,sys;print(sorted(json.load(open(sys.argv[1]))["hooks"]))' "$gos")" "['PostToolUse', 'PostToolUseFailure', 'PreToolUse']" "claude --wire: guard only (PreToolUse + the outcome pair): no Honest Jev, redact or Stop event"
+ok "$(python3 -c 'import json,sys;d=json.load(open(sys.argv[1]))["hooks"];print(sorted({h["command"] for ev in d for e in d[ev] for h in e["hooks"]}))' "$gos")" "['$guard_cmd']" "claude --wire: every wired hook command is the guard script"
+ok "$(python3 -c 'import json,sys;d=json.load(open(sys.argv[1]))["hooks"];print([(ev, len(d[ev]), d[ev][0]["matcher"]) for ev in sorted(d)])' "$gos")" "[('PostToolUse', 1, 'Bash|Read|NotebookRead|Grep'), ('PostToolUseFailure', 1, 'Bash|Read|NotebookRead|Grep'), ('PreToolUse', 1, 'Bash|Read|NotebookRead|Grep')]" "claude --wire: one guard entry per event after two runs, one matcher"
+# --experimental adds the rest on top of the guard hooks, once; a plain --wire afterwards changes nothing (it never removes a hook)
+HOME=$goH bash "$root/install.sh" --claude --wire --experimental >/dev/null 2>&1
+HOME=$goH bash "$root/install.sh" --claude --wire --experimental >/dev/null 2>&1
+ok "$(python3 -c 'import json,sys;print(sorted(json.load(open(sys.argv[1]))["hooks"]))' "$gos")" "['PostToolUse', 'PostToolUseFailure', 'PreToolUse', 'SessionStart', 'Stop', 'SubagentStart', 'UserPromptSubmit']" "claude --wire --experimental: Honest Jev levels + redact + Stop are added to the guard hooks"
+ok "$(python3 -c 'import json,sys;d=json.load(open(sys.argv[1]))["hooks"];p=d["PreToolUse"];print(len(p), p[0]["matcher"], p[1]["matcher"], sum(1 for ev in d for e in d[ev] for h in e["hooks"] if h["command"]==sys.argv[2]))' "$gos" "$guard_cmd")" "2 Bash|Read|NotebookRead|Grep mcp__.*__jev_classify|jev_classify 3" "claude --wire --experimental: guard first, redact second, the guard script three times (Pre + the outcome pair), no duplicate after two runs"
+cp "$gos" "$tmp/go-set2"
+HOME=$goH bash "$root/install.sh" --claude --wire >"$tmp/go-plain.out" 2>&1
+ok "$(cmp -s "$gos" "$tmp/go-set2" && echo same)" same "claude --wire after --experimental: settings byte-identical (nothing removed)"
+ok "$(grep -c '^unchanged ->' "$tmp/go-plain.out")" 2 "claude --wire after --experimental: MCP and hook files reported as unchanged"
+xH="$tmp/experhome"; mkdir -p "$xH"
+HOME=$xH bash "$root/install.sh" --claude --experimental >/dev/null 2>"$tmp/exper.err"; ok "$?" 2 "flags: --experimental without --wire -> exit 2"
+ok "$(grep -c -- '--experimental needs --wire' "$tmp/exper.err")" 1 "flags: --experimental without --wire says why"
+ok "$([ -e "$xH/.local" ] || [ -e "$xH/.claude" ] && echo wrote || echo clean)" clean "flags: --experimental without --wire is refused before anything is installed"
+goP="$tmp/omp-guardonly"; mkdir -p "$goP/h"
+HOME=$goP/h PI_CODING_AGENT_DIR=$goP/agent bash "$root/install.sh" --omp --wire >/dev/null 2>&1
+ok "$([ -f "$goP/agent/hooks/pre/jev-guard.ts" ] && [ ! -e "$goP/agent/hooks/pre/jev-honest.ts" ] && echo guard-only)" guard-only "omp --wire: the guard hook only, no jev-honest.ts"
+HOME=$goP/h PI_CODING_AGENT_DIR=$goP/agent bash "$root/install.sh" --omp --wire --experimental >/dev/null 2>&1
+ok "$([ -f "$goP/agent/hooks/pre/jev-guard.ts" ] && [ -f "$goP/agent/hooks/pre/jev-honest.ts" ] && echo both)" both "omp --wire --experimental: jev-honest.ts is added"
+printf '{"hooks": {"PostToolUse": {}}}\n' > "$goH/.claude/settings.json"
+HOME=$goH bash "$root/install.sh" --claude --wire >/dev/null 2>"$tmp/go.err"; ok "$?" 1 "merge_json: a guard-only --wire refuses a non-array PostToolUse"
+ok "$(grep -c 'PostToolUse is not a JSON array' "$tmp/go.err")" 1 "merge_json: ... and says so"
+# ── --wire --experimental (claude): the full hook set from both shipped templates; dedupe; --no-hook ─
 gH="$tmp/guardhome"; mkdir -p "$gH"
-HOME=$gH bash "$root/install.sh" --claude --wire >/dev/null 2>&1
-HOME=$gH bash "$root/install.sh" --claude --wire >/dev/null 2>&1
+HOME=$gH bash "$root/install.sh" --claude --wire --experimental >/dev/null 2>&1
+HOME=$gH bash "$root/install.sh" --claude --wire --experimental >/dev/null 2>&1
 gs="$gH/.claude/settings.json"
 ok "$(python3 -c 'import json,sys;d=json.load(open(sys.argv[1]));p=d["hooks"]["PreToolUse"];print(len(p), p[0]["matcher"], p[0]["hooks"][0]["command"], p[1]["matcher"], "jev-classify-redact.js" in p[1]["hooks"][0]["command"])' "$gs")" "2 Bash|Read|NotebookRead|Grep $gH/.local/share/honest-jev/hooks/jev-guard-hook.sh mcp__.*__jev_classify|jev_classify True" "claude --wire: guard + redact PreToolUse after two runs; \$HOME resolved; no duplicate"
 ok "$(python3 -c 'import json,sys;print(sorted(json.load(open(sys.argv[1]))["hooks"]))' "$gs")" "['PostToolUse', 'PostToolUseFailure', 'PreToolUse', 'SessionStart', 'Stop', 'SubagentStart', 'UserPromptSubmit']" "claude --wire: full Honest Jev hook set (levels + guard + redact + outcome + Stop)"
 ok "$(python3 -c 'import json,sys;d=json.load(open(sys.argv[1]))["hooks"];print([(ev, len(d[ev]), d[ev][0]["matcher"], d[ev][0]["hooks"][0]["command"], d[ev][0]["hooks"][0]["timeout"]) for ev in ("PostToolUse","PostToolUseFailure")])' "$gs")" "[('PostToolUse', 1, 'Bash|Read|NotebookRead|Grep', '$gH/.local/share/honest-jev/hooks/jev-guard-hook.sh', 5), ('PostToolUseFailure', 1, 'Bash|Read|NotebookRead|Grep', '$gH/.local/share/honest-jev/hooks/jev-guard-hook.sh', 5)]" "claude --wire: PostToolUse + PostToolUseFailure outcome hooks run the guard script, same matcher as PreToolUse, once after two runs"
 # \$HOME form already present must not duplicate when --wire expands to absolute
 dupH="$tmp/duphome"; mkdir -p "$dupH/.claude"
-python3 -c 'import json,os,sys; h=sys.argv[1]; t=json.load(open("config/claude-settings-hook.json")); json.dump(t, open(os.path.join(h,".claude/settings.json"),"w"), indent=2); open(os.path.join(h,".claude/settings.json"),"a").write("\n")' "$dupH"
-HOME=$dupH bash "$root/install.sh" --claude --wire >/dev/null 2>&1
+python3 -c '
+import json, os, sys
+h = sys.argv[1]
+t = {"hooks": {}}
+for f in ("config/claude-settings-hook.json", "config/claude-settings-experimental.json"):
+    for ev, entries in json.load(open(f))["hooks"].items(): t["hooks"].setdefault(ev, []).extend(entries)
+json.dump(t, open(os.path.join(h, ".claude/settings.json"), "w"), indent=2); open(os.path.join(h, ".claude/settings.json"), "a").write("\n")' "$dupH"
+HOME=$dupH bash "$root/install.sh" --claude --wire --experimental >/dev/null 2>&1
 ok "$(python3 -c 'import json,sys;d=json.load(open(sys.argv[1]));p=d["hooks"]["PreToolUse"];print(len(p), sum(1 for e in p for h in e["hooks"] if "jev-guard-hook.sh" in h["command"]), all("$HOME" not in h["command"] for e in p for h in e["hooks"]))' "$dupH/.claude/settings.json")" "2 1 True" "claude --wire: \$HOME template form deduped against expanded path; commands expanded"
 ok "$(python3 -c 'import json,sys;d=json.load(open(sys.argv[1]))["hooks"];print([(ev, len(d[ev]), all("$HOME" not in h["command"] for e in d[ev] for h in e["hooks"])) for ev in ("PostToolUse","PostToolUseFailure")])' "$dupH/.claude/settings.json")" "[('PostToolUse', 1, True), ('PostToolUseFailure', 1, True)]" "claude --wire: \$HOME template form of the outcome hooks deduped against the expanded path"
 nH="$tmp/nohookhome"; mkdir -p "$nH"
@@ -400,8 +479,8 @@ cat > "$mH/.claude/settings.json" <<JSON
   "SessionStart": [{"hooks": [{"type": "command", "command": "/usr/local/bin/my-start.sh"}]}]
 }}
 JSON
-HOME=$mH bash "$root/install.sh" --claude --wire >/dev/null 2>&1
-HOME=$mH bash "$root/install.sh" --claude --wire >/dev/null 2>&1
+HOME=$mH bash "$root/install.sh" --claude --wire --experimental >/dev/null 2>&1
+HOME=$mH bash "$root/install.sh" --claude --wire --experimental >/dev/null 2>&1
 ms="$mH/.claude/settings.json"
 ok "$(python3 -c 'import json,sys;d=json.load(open(sys.argv[1]));p=d["hooks"]["PreToolUse"];w={"matcher":"Write","hooks":[{"type":"command","command":"/usr/local/bin/my-write-hook.sh","timeout":3}]};ss=d["hooks"]["SessionStart"];print(len(p), [e.get("matcher") for e in p], p[0]==w, ss[0]=={"hooks":[{"type":"command","command":"/usr/local/bin/my-start.sh"}]}, any("jev-honest-activate.js" in h.get("command","") for e in ss for h in e.get("hooks",[])), len([e for e in p if any("jev-guard-hook.sh" in h.get("command","") for h in e.get("hooks",[]))]))' "$ms")" "3 ['Write', 'Bash|Read|NotebookRead|Grep', 'mcp__.*__jev_classify|jev_classify'] True True True 1" "claude --wire: stale guard matcher refreshed, redact added, user hooks untouched, no duplicate"
 
@@ -422,12 +501,12 @@ cat > "$migH/.claude/settings.json" <<JSON
   "SessionStart": [{"hooks": [{"type": "command", "command": "/usr/local/bin/my-start.sh"}]}]
 }}
 JSON
-HOME=$migH bash "$root/install.sh" --claude --wire >/dev/null 2>&1
+HOME=$migH bash "$root/install.sh" --claude --wire --experimental >/dev/null 2>&1
 ok "$([ -d "$migH/.local/share/honest-jev/hooks" ] && [ -f "$migH/.local/share/honest-jev/installed-ref" ] && echo yes)" yes "migrate: old share dir moved to honest-jev (stamp survived)"
 ok "$([ -L "$migH/.local/share/jev-agent-skills" ] && readlink "$migH/.local/share/jev-agent-skills")" "honest-jev" "migrate: symlink left at old path"
 ok "$(python3 -c 'import json,sys;d=json.load(open(sys.argv[1]));p=d["hooks"]["PreToolUse"];print(p[1]["hooks"][0]["command"])' "$migH/.claude/settings.json")" "$migH/.local/share/honest-jev/hooks/jev-guard-hook.sh" "migrate --wire: old-path guard command rewritten"
 ok "$(python3 -c 'import json,sys;d=json.load(open(sys.argv[1]));print(d["hooks"]["PreToolUse"][0]["hooks"][0]["command"], d["hooks"]["SessionStart"][0]["hooks"][0]["command"])' "$migH/.claude/settings.json")" "/usr/local/bin/my-write-hook.sh /usr/local/bin/my-start.sh" "migrate --wire: user hooks untouched"
-HOME=$migH bash "$root/install.sh" --claude --wire >/dev/null 2>&1
+HOME=$migH bash "$root/install.sh" --claude --wire --experimental >/dev/null 2>&1
 ok "$(python3 -c 'import json,sys;d=json.load(open(sys.argv[1]));p=d["hooks"]["PreToolUse"];g=[e for e in p if any("jev-guard-hook.sh" in h.get("command","") for h in e.get("hooks",[]))];print(len(p), len(g), g[0]["hooks"][0]["command"])' "$migH/.claude/settings.json")" "3 1 $migH/.local/share/honest-jev/hooks/jev-guard-hook.sh" "migrate: second --wire is idempotent (Write+guard+redact, path stays new)"
 # the outcome hooks (PostToolUse / PostToolUseFailure) written with an old-path guard command and a stale matcher: migrated, refreshed, no duplicate, user hook kept
 migP="$tmp/migposthome"; mkdir -p "$migP/.local/share/jev-agent-skills/hooks" "$migP/.claude"
@@ -485,7 +564,7 @@ ok "$(grep -c 'PreToolUse entries must be objects' "$tmp/hk.err")" 1 "merge_json
 ok "$(grep -c 'Traceback' "$tmp/hk.err" || true)" 0 "merge_json: non-object PreToolUse entry gives no traceback"
 ok "$(cat "$hk/.claude/settings.json")" '{"hooks": {"PreToolUse": [1]}}' "merge_json: refused hooks file left untouched"
 printf '{"hooks": {"SessionStart": {}}}\n' > "$hk/.claude/settings.json"
-HOME=$hk bash "$root/install.sh" --claude --wire >/dev/null 2>"$tmp/hk.err"; rc=$?
+HOME=$hk bash "$root/install.sh" --claude --wire --experimental >/dev/null 2>"$tmp/hk.err"; rc=$?
 ok "$([ "$rc" -ne 0 ] && echo nonzero)" nonzero "merge_json: non-array SessionStart refused with nonzero exit"
 ok "$(grep -c 'SessionStart is not a JSON array' "$tmp/hk.err")" 1 "merge_json: non-array SessionStart gives a message"
 ok "$(ls -A "$hk/.claude" | grep -c 'jev-bak' || true)" 0 "merge_json: refused SessionStart file gets no backup"
@@ -501,16 +580,18 @@ ok "$(cmp -s "$nH/.claude.json" "$tmp/noop-mcp1" && cmp -s "$nH/.claude/settings
 
 # ── config dirs: CLAUDE_CONFIG_DIR and PI_CODING_AGENT_DIR move every user-scope path ─
 cH="$tmp/cfghome"; cC="$tmp/cfgdir-claude"; mkdir -p "$cH"
-HOME=$cH CLAUDE_CONFIG_DIR=$cC bash "$root/install.sh" --claude --wire >/dev/null 2>&1
+HOME=$cH CLAUDE_CONFIG_DIR=$cC bash "$root/install.sh" --claude --wire --experimental >/dev/null 2>&1
 ok "$(python3 -c 'import json,sys; print("jev" in json.load(open(sys.argv[1]))["mcpServers"])' "$cC/.claude.json")" True "CLAUDE_CONFIG_DIR: MCP entry in \$CLAUDE_CONFIG_DIR/.claude.json"
 ok "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1]))["hooks"]["PreToolUse"]))' "$cC/settings.json")" 2 "CLAUDE_CONFIG_DIR: guard + redact hooks in \$CLAUDE_CONFIG_DIR/settings.json"
 ok "$([ -d "$cC/skills/jev-classify" ] && echo yes)" yes "CLAUDE_CONFIG_DIR: skills copied to \$CLAUDE_CONFIG_DIR/skills"
 ok "$(if [ -e "$cH/.claude.json" ] || [ -e "$cH/.claude" ]; then echo leaked; else echo clean; fi)" clean "CLAUDE_CONFIG_DIR: nothing written to the default ~/.claude"
 pH="$tmp/ompdhome"; pP="$tmp/omp-agent"; mkdir -p "$pH"
-HOME=$pH PI_CODING_AGENT_DIR=$pP bash "$root/install.sh" --omp --wire >/dev/null 2>&1
+HOME=$pH PI_CODING_AGENT_DIR=$pP bash "$root/install.sh" --omp --wire --experimental >/dev/null 2>&1
 ok "$([ -f "$pP/mcp.json" ] && [ -f "$pP/hooks/pre/jev-guard.ts" ] && [ -f "$pP/hooks/pre/jev-honest.ts" ] && [ -d "$pP/skills/jev-classify" ] && echo yes)" yes "PI_CODING_AGENT_DIR: mcp.json, guard+honest hooks and skills in the override dir"
 ok "$(if [ -e "$pH/.omp/agent/mcp.json" ] || [ -e "$pH/.omp/agent/skills" ]; then echo leaked; else echo clean; fi)" clean "PI_CODING_AGENT_DIR: nothing written to the default ~/.omp/agent"
 
+# The doctor tests from here to the end-of-run hint describe the MODEL path too (a server is wired and compared with); model off is tested after the fingerprint cases.
+export JEV_GUARD_MODEL=on
 # ── --doctor: MCP handshake order, tool count, exit codes; flags that must run alone ─
 dH="$tmp/doctorhome"; mkdir -p "$dH/.local/bin"; printf '#!/bin/sh\n' > "$dH/.local/bin/jev-call"; chmod +x "$dH/.local/bin/jev-call"
 dstub="$tmp/doctorstub"; mkdir -p "$dstub"; dlog="$tmp/doctor.log"
@@ -573,6 +654,17 @@ ok "$(ls -A "$dtd" | wc -l | tr -d ' ')" 0 "doctor: no temp file left in TMPDIR 
 HOME=$dH TMPDIR="$dtd" DOCTOR_LOG="$dlog" DOCTOR_CFG_LOG="$tmp/doctor-cfg.log" DOCTOR_ARGV_LOG="$tmp/doctor-argv.log" PATH="$dstub:$PATH" JEV_MCP_URL=https://x.example/mcp JEV_MCP_TOKEN=tok STUB_TOOLS=14 bash "$root/install.sh" --doctor >/dev/null 2>&1
 ok "$(ls -A "$dtd" | wc -l | tr -d ' ')" 0 "doctor: no temp file left in TMPDIR after a failing run"
 rm -rf "$dtd"
+# the model path off (the default) + a server configured: /health, auth and the tool count are still checked (the MCP tools use the server); the
+# rules fingerprint is neither fetched nor compared, so a Worker whose rules differ is not a failure
+: > "$tmp/doctor-argv.log"
+JEV_GUARD_MODEL=off STUB_FP="$other_fp" run_doctor "$want" >"$tmp/doc-off-srv.out" 2>&1; rc=$?
+ok "$rc" 0 "doctor, model off + server whose rules differ: exit 0 (its rules are not used)"
+ok "$(grep -c "tools/list = $want tools" "$tmp/doc-off-srv.out")" 1 "doctor, model off + server: the tool count is still checked"
+ok "$(grep -c '^\(ok   guard rules match\|FAIL guard rules differ\)' "$tmp/doc-off-srv.out" || true)" 0 "doctor, model off + server: no fingerprint verdict"
+ok "$(grep -c -- '-D - ' "$tmp/doctor-argv.log" || true)" 0 "doctor, model off + server: no fingerprint request is made"
+ok "$(notes_of "$(cat "$tmp/doc-off-srv.out")")" "$n_off" "doctor, model off + server: the only note says the guard runs on local rules only"
+: > "$tmp/doctor-argv.log"; JEV_GUARD_MODEL=on STUB_FP="$other_fp" run_doctor "$want" >/dev/null 2>&1
+ok "$([ "$(grep -c -- '-D - ' "$tmp/doctor-argv.log")" -ge 1 ] && echo yes)" yes "doctor, model on + server: the fingerprint request is made (control: the check above can fail)"
 # ── docs that tell a reader to write the env file: the documented form must be one the hooks read ──
 # The README's "Configure the client" heredoc is extracted verbatim (placeholders <...> filled in) and written as ~/.config/jev/env;
 # install.sh --doctor (env_get, the same reader rule as the hooks and jev-call) must see both values, from the file.
@@ -592,6 +684,7 @@ hint_out=$(HOME="$tmp/hinthome" bash "$root/install.sh" --claude 2>&1)
 ok "$(printf '%s\n' "$hint_out" | grep -c 'restart omp to load the hooks; /reload-plugins does not reload them')" 1 "install.sh hint: omp needs a restart for hooks, /reload-plugins does not reload them"
 ok "$(printf '%s\n' "$hint_out" | grep -c 'omp: /reload-plugins,')" 0 "install.sh hint: no longer sends omp users to /reload-plugins for hooks"
 ok "$(printf '%s\n' "$hint_out" | grep -c 'not both: they would register every hook twice')" 1 "install.sh hint: plugin and --wire are not both"
+unset JEV_GUARD_MODEL
 # ── omp hooks: install.sh without --wire (the jev-update path) refreshes an existing copy, never creates one ──
 rel_g="$root/hooks/omp/jev-guard.ts"; rel_h="$root/hooks/omp/jev-honest.ts"
 # (1) stale guard + stale honest present -> both equal the release copy; the line names the file; a current file is not reported
