@@ -19,6 +19,7 @@ step "guard prompt text: Why/Safer/Next shape against the shared fixture (python
 step "scripts: jev-report / jev-outcome" node --test tests/ledger-report.test.mjs
 step "jev-call: a kit_decide call appends one content-free ledger row (stub curl)" python3 -W ignore -m unittest tests/test_jev_call_ledger.py
 step "local-first guard: rule-decided commands never touch the network, notice, fallbacks (python hook)" python3 -W ignore -m unittest tests/test_local_first.py
+step "shrink hooks: would_have pass-through, oversize prefix cut points, JEV_GUARD_MODEL off, asked_ran via PostToolUse (python hook)" python3 -W ignore -m unittest tests/test_shrink_hooks.py
 if command -v bun >/dev/null 2>&1; then
   step "omp hook (bun)" bun test tests/ledger-omp.test.ts
   step "omp hook, shadow mode (bun)" bun test tests/ledger-omp-shadow.test.ts
@@ -26,6 +27,8 @@ if command -v bun >/dev/null 2>&1; then
   step "omp guard sends JEV_GUARD_ASK_AT as ask_at (bun)" bun test tests/guard-omp-ask-at.test.ts
   step "guard prompt text: Why/Safer/Next shape against the shared fixture (bun)" bun test tests/guard-format-omp.test.ts
   step "local-first guard: omp hook, in-process rules, corpus parity (bun)" bun test tests/local-first-omp.test.ts
+  step "omp guard defaults: no-UI allow + no_ui_allowed, would_have pass-through, JEV_GUARD_MODEL off (bun)" bun test tests/shrink-omp-defaults.test.ts
+  step "omp guard oversize: command prefix judged by the local rules, file_path in full, cut-point cases (bun)" bun test tests/shrink-omp-oversize.test.ts
   step "omp honest hook: size cap, rule-text cleaning, legacy notice, FIFO (bun)" bun test tests/honest-omp.test.ts
 else
   echo "SKIP omp hook tests (bun not on PATH)"

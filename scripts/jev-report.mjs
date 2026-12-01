@@ -1,12 +1,16 @@
 #!/usr/bin/env node
-// jev-report: read decision-ledger JSONL (hooks write it; see hooks/jev_ledger.py) and print four sections.
+// jev-report: read decision-ledger JSONL (hooks write it; see hooks/jev_ledger.py) and print four sections, plus a fifth with --since.
 //   Coverage        which kit tools have rows in this ledger, and why a tool may have none
 //   Observed        exact quantities computed from row fields only (the fail-open rate and Jev spend are LOWER BOUNDS)
 //   Outcome-linked  only rows that have an outcome label, with n and the label's source (self-reported / host-observed)
 //   Estimated       every figure prints its inputs and assumptions on the same line; never computed without inputs
-// Usage: jev-report [--json] [--price-table <file.json>] [ledger.jsonl ...]
+//   Real catches    (--since only) enforced blocks and approved/ran asks since the date, per host and rule, and a content-free review
+//                   list, one line {ts, host, rule, decision_id} per catch; `jev-outcome <id> caught|noise` labels a catch
+// Usage: jev-report [--json] [--since <ISO date|YYYY-MM-DD>] [--price-table <file.json>] [ledger.jsonl ...]
 //   default input: $JEV_LEDGER, else $XDG_STATE_HOME/jev/ledger.jsonl, else ~/.local/state/jev/ledger.jsonl,
 //   plus every rotated generation next to it (ledger.jsonl.<UTC stamp>-<pid>)
+//   --since keeps the decision rows whose ts is at or after the date (a date alone means 00:00 UTC) and skips a rotated generation
+//   whose stamp, the moment it was rotated, is before it; their outcome rows leave with them. A row with no readable ts is dropped.
 //   price table: {"usd_per_mtok": {"<tier name>": <number>, ...}}  (only used for the dispatch estimate)
 // Zero dependencies. Reads files only; never writes, never calls the network.
 import { existsSync, readFileSync, readdirSync } from "node:fs";
@@ -15,7 +19,13 @@ import { basename, dirname, isAbsolute, join } from "node:path";
 import { pathToFileURL } from "node:url";
 
 const LOW_N = 30;
-const ASK_LABELS = ["approved", "denied", "abandoned", "no_ui"];
+// Guard-ask outcomes. `no_ui` (omp: nobody to ask, the ask was blocked) and `no_ui_allowed` (omp: nobody to ask, the ask was allowed through, the
+// default) are machine answers, never counted as answered. `asked_ran` (Claude Code: the asked command ran, seen through PostToolUse or
+// PostToolUseFailure) is answered by running; a declined Claude ask fires neither event and stays unknown.
+const ASK_LABELS = ["approved", "denied", "abandoned", "no_ui", "no_ui_allowed", "asked_ran"];
+const MACHINE_LABELS = ["no_ui", "no_ui_allowed"];
+const RAN_LABELS = ["approved", "asked_ran"];
+const REVIEW_LABELS = ["caught", "noise"]; // a human's verdict on a catch; kept apart from the ask outcome so neither hides the other
 const DISPATCH_LABELS = ["followed", "overridden"];
 const ROTATED_RE = /\.\d{8}T\d{12}Z-\d+$/;
 const KIT_TOOLS = {
@@ -84,15 +94,39 @@ const finite = (v) => (typeof v === "number" && Number.isFinite(v) ? v : null);
 function quantile(sorted, q) { if (!sorted.length) return null; return sorted[Math.min(sorted.length - 1, Math.max(0, Math.ceil(q * sorted.length) - 1))]; }
 const sourceOf = (o) => (o.source === "host_observed" ? "host-observed" : "self-reported");
 
-export function buildReport(decisions, outcomes, { priceTable = null } = {}) {
+/** `--since` value as epoch ms: an ISO date (`2026-11-20`, 00:00 UTC) or timestamp (no zone = UTC), else null. */
+export function parseSince(s) {
+  const t = String(s ?? "").trim();
+  if (!/^\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,6})?)?(?:Z|[+-]\d{2}:\d{2})?)?$/.test(t)) return null;
+  const ms = Date.parse(/T/.test(t) && !/(?:Z|[+-]\d{2}:\d{2})$/.test(t) ? `${t}Z` : t);
+  return Number.isFinite(ms) ? ms : null;
+}
+
+/** Epoch ms a rotated generation was rotated (its name's UTC stamp), or null for any other file name. */
+export function rotatedAt(file) {
+  const m = /\.(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})\d{6}Z-\d+$/.exec(basename(file));
+  return m ? Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], +m[6]) : null;
+}
+
+export function buildReport(decisions, outcomes, { priceTable = null, since = null } = {}) {
+  let dropped = 0;
+  if (since !== null) {
+    const keep = decisions.filter((d) => { const t = Date.parse(String(d.ts ?? "")); return Number.isFinite(t) && t >= since; });
+    const gone = new Set(decisions.filter((d) => !keep.includes(d)).map((d) => d.decision_id));
+    dropped = decisions.length - keep.length;
+    outcomes = outcomes.filter((o) => !gone.has(o.decision_id)); // the outcome of a row the date dropped is not an orphan
+    decisions = keep;
+  }
   const n = decisions.length;
   const byId = new Map(decisions.map((d) => [d.decision_id, d]));
   const latest = new Map(); // latest outcome per decision_id wins (file order breaks timestamp ties)
+  const reviewed = new Map(); // the latest caught/noise label per decision_id, separately: a review never replaces the ask outcome, nor the reverse
   let orphan = 0;
   for (const o of outcomes) {
     if (!byId.has(o.decision_id)) { orphan++; continue; }
-    const prev = latest.get(o.decision_id);
-    if (!prev || String(o.ts ?? "") >= String(prev.ts ?? "")) latest.set(o.decision_id, o);
+    const into = REVIEW_LABELS.includes(o.label) ? reviewed : latest;
+    const prev = into.get(o.decision_id);
+    if (!prev || String(o.ts ?? "") >= String(prev.ts ?? "")) into.set(o.decision_id, o);
   }
 
   // ── Coverage ──
@@ -126,6 +160,9 @@ export function buildReport(decisions, outcomes, { priceTable = null } = {}) {
     fail_open: { ...rate(failOpen.length, n), reasons: count(failOpen, (d) => d.fail_reason), lower_bound: true },
     fail_closed: { ...rate(failClosed.length, n), reasons: count(failClosed, (d) => d.fail_reason) },
     not_enforced: { count: decisions.filter((d) => d.enforced === false).length, would_have: count(decisions.filter((d) => d.enforced === false), (d) => d.would_have) },
+    // every decision row with a would_have, enforced or not: an enforced allow that the shrunk guard converted (would have asked), a
+    // fail-open flag, an oversize allow, and the not-enforced shadow rows above (each row is counted once here)
+    would_have: (() => { const w = decisions.filter((d) => typeof d.would_have === "string" && d.would_have !== ""); return { count: w.length, by_value: count(w, (d) => d.would_have), by_rule: count(w, (d) => d.rule), enforced: w.filter((d) => d.enforced !== false).length }; })(),
     by_rule: count(decisions.filter((d) => d.rule), (d) => d.rule),
     latency_ms: { n: lat.length, p50: quantile(lat, 0.5), p95: quantile(lat, 0.95) },
     jev: { calls, input_tokens: inTok, output_tokens: outTok, cost_by_source: cost, calls_without_cost: unknownCost, lower_bound: true },
@@ -135,16 +172,17 @@ export function buildReport(decisions, outcomes, { priceTable = null } = {}) {
   const withOutcome = (pred) => [...latest.values()].map((o) => ({ o, d: byId.get(o.decision_id) })).filter(({ o, d }) => pred(d, o));
   const askRows = decisions.filter((d) => d.tool === "kit_guard_command" && d.decision === "ask");
   const askOutcomes = withOutcome((d, o) => d.tool === "kit_guard_command" && d.decision === "ask" && ASK_LABELS.includes(o.label));
-  const answered = askOutcomes.filter(({ o }) => o.label !== "no_ui");
+  const answered = askOutcomes.filter(({ o }) => !MACHINE_LABELS.includes(o.label)); // asked_ran counts: answered by running the command
+  const ranOf = (xs) => xs.filter(({ o }) => RAN_LABELS.includes(o.label)).length;
   const dispatchRows = decisions.filter((d) => d.tool === "kit_size_dispatch");
   const dispatchOutcomes = withOutcome((d, o) => d.tool === "kit_size_dispatch" && DISPATCH_LABELS.includes(o.label));
   const outcomeLinked = {
-    outcome_rows: latest.size, orphan_outcome_rows: orphan,
+    outcome_rows: new Set([...latest.keys(), ...reviewed.keys()]).size, orphan_outcome_rows: orphan,
     ask: askOutcomes.length === 0
       ? { available: false, ask_decisions: askRows.length, note: "unavailable (no Pre/Post correlation)" }
       : { available: true, n: askOutcomes.length, labels: count(askOutcomes, ({ o }) => o.label), sources: count(askOutcomes, ({ o }) => sourceOf(o)),
-          approved: rate(answered.filter(({ o }) => o.label === "approved").length, answered.length),
-          by_rule: Object.fromEntries(Object.entries(groupBy(answered, ({ d }) => d.rule ?? "none")).map(([r, xs]) => [r, { n: xs.length, approved: xs.filter(({ o }) => o.label === "approved").length }])) },
+          approved: rate(ranOf(answered), answered.length), // approved by the user, or asked and ran (Claude: a declined ask leaves no event and is not here)
+          by_rule: Object.fromEntries(Object.entries(groupBy(answered, ({ d }) => d.rule ?? "none")).map(([r, xs]) => [r, { n: xs.length, approved: ranOf(xs) }])) },
     dispatch: dispatchOutcomes.length === 0
       ? { available: false, dispatch_decisions: dispatchRows.length, note: "unavailable (no outcome reports)" }
       : { available: true, n: dispatchOutcomes.length, labels: count(dispatchOutcomes, ({ o }) => o.label), sources: count(dispatchOutcomes, ({ o }) => sourceOf(o)),
@@ -178,7 +216,19 @@ export function buildReport(decisions, outcomes, { priceTable = null } = {}) {
       : { dispatch_downshift: { name: NAME, measurable: true, label: "estimated", n: priced, unpriced, missing_tokens: missingTokens, deduped, subagent_tokens: tokens, usd: Math.round(usd * 1e6) / 1e6,
           assumptions: "counts only followed recommendations (a self-selected subset); the baseline is the agent's own proposed tier, not what it would have done without the advice; assumes the recommended tier does the same work at the same token count; a cost-equivalent from the price table, not a token count" } };
   }
-  return { coverage, observed, outcome_linked: outcomeLinked, estimated };
+  // ── Real catches (--since only) ──
+  const catches = since === null ? null : decisions.filter((d) => d.tool === "kit_guard_command" && ((d.decision === "block" && d.enforced !== false) || (d.decision === "ask" && RAN_LABELS.includes(latest.get(d.decision_id)?.label))))
+    .sort((a, b) => String(a.ts).localeCompare(String(b.ts)));
+  const hostRule = (xs) => count(xs, (d) => `${d.host ?? "none"}/${d.rule ?? "none"}`);
+  const realCatches = catches === null ? null : {
+    since: new Date(since).toISOString(), rows_dropped_by_since: dropped,
+    blocks: { n: catches.filter((d) => d.decision === "block").length, by_host_rule: hostRule(catches.filter((d) => d.decision === "block")) },
+    approved_asks: { n: catches.filter((d) => d.decision === "ask").length, by_host_rule: hostRule(catches.filter((d) => d.decision === "ask")) },
+    labels: { caught: catches.filter((d) => reviewed.get(d.decision_id)?.label === "caught").length, noise: catches.filter((d) => reviewed.get(d.decision_id)?.label === "noise").length,
+      unlabelled: catches.filter((d) => !reviewed.has(d.decision_id)).length },
+    review: catches.map((d) => ({ ts: d.ts ?? null, host: d.host ?? null, rule: d.rule ?? null, decision_id: d.decision_id, kind: d.decision, label: reviewed.get(d.decision_id)?.label ?? null })),
+  };
+  return { coverage, observed, outcome_linked: outcomeLinked, estimated, ...(realCatches ? { real_catches: realCatches } : {}) };
 }
 
 const fmtRate = (r) => (r.n === 0 ? "n/a (n=0)" : `${r.pct}% (${r.k}/${r.n})${r.low_n ? " low n" : ""}`);
@@ -199,6 +249,8 @@ export function renderText(r, { skipped = 0, files = [] } = {}) {
   L.push("    LOWER BOUND: a missing interpreter, a host-level hook timeout and a crashed hook leave no row");
   L.push(`  fail-closed:    ${fmtRate(o.fail_closed)}  reasons: ${fmtMap(o.fail_closed.reasons)}`);
   L.push(`  not enforced:   ${o.not_enforced.count} (would have: ${fmtMap(o.not_enforced.would_have)})`);
+  L.push(`  would have asked, all rows: ${o.would_have.count} (${fmtMap(o.would_have.by_value)}; ${o.would_have.enforced} of them enforced allows; by rule: ${fmtMap(o.would_have.by_rule)})`);
+  L.push("    every decision row with a would_have: converted asks, fail-open flags, oversize allows, and the not-enforced rows above; a shadow row is counted once");
   L.push(`  rules fired:    ${fmtMap(o.by_rule)}`);
   L.push(`  latency ms:     p50=${o.latency_ms.p50 ?? "n/a"} p95=${o.latency_ms.p95 ?? "n/a"} (n=${o.latency_ms.n}${o.latency_ms.n < LOW_N ? ", low n" : ""})`);
   const c = o.jev;
@@ -209,7 +261,8 @@ export function renderText(r, { skipped = 0, files = [] } = {}) {
   const ol = r.outcome_linked;
   L.push("", `OUTCOME-LINKED (rows with an outcome label; ${ol.outcome_rows} outcome row(s)${ol.orphan_outcome_rows ? `, ${ol.orphan_outcome_rows} orphaned` : ""})`);
   if (ol.ask.available) {
-    L.push(`  guard ask outcomes (n=${ol.ask.n}; sources: ${fmtMap(ol.ask.sources)}): ${fmtMap(ol.ask.labels)}; approved ${fmtRate(ol.ask.approved)} of answered (no_ui excluded)`);
+    L.push(`  guard ask outcomes (n=${ol.ask.n}; sources: ${fmtMap(ol.ask.sources)}): ${fmtMap(ol.ask.labels)}; approved or ran ${fmtRate(ol.ask.approved)} of answered (no_ui and no_ui_allowed excluded; asked_ran counts as answered)`);
+    L.push("    a declined Claude Code ask fires no event, so it has no outcome here and stays unknown");
     for (const [rule, v] of Object.entries(ol.ask.by_rule)) L.push(`    ${clean(rule)}: approved ${v.approved}/${v.n}`);
   } else L.push(`  guard ask outcomes: ${ol.ask.note} (${ol.ask.ask_decisions} ask decision(s) in ledger)`);
   if (ol.dispatch.available) L.push(`  dispatch recommendations (n=${ol.dispatch.n}; sources: ${fmtMap(ol.dispatch.sources)}): ${fmtMap(ol.dispatch.labels)}; followed ${fmtRate(ol.dispatch.followed)}`);
@@ -223,16 +276,30 @@ export function renderText(r, { skipped = 0, files = [] } = {}) {
     L.push(`    assumptions: ${e.assumptions}`);
   } else L.push(`  ${e.name}: ${e.note}`);
   L.push("  guard and verify deliver quality, not token savings; no token figure is estimated for them.");
+  if (r.real_catches) {
+    const rc = r.real_catches;
+    L.push("", `REAL CATCHES since ${rc.since} (enforced blocks, and asks the user approved or that ran; ${rc.rows_dropped_by_since} older or undated row(s) dropped)`);
+    L.push(`  enforced blocks:  ${rc.blocks.n} (by host/rule: ${fmtMap(rc.blocks.by_host_rule)})`);
+    L.push(`  approved asks:    ${rc.approved_asks.n} (by host/rule: ${fmtMap(rc.approved_asks.by_host_rule)})`);
+    L.push(`  reviewed:         caught=${rc.labels.caught} noise=${rc.labels.noise} unlabelled=${rc.labels.unlabelled} (jev-outcome <decision_id> caught|noise; self-reported)`);
+    L.push("  review list (ts, host, rule, decision_id; no command text is ever stored: match a line to your session by its timestamp):");
+    for (const x of rc.review) L.push(`    ${clean(x.ts ?? "no-ts")} ${clean(x.host ?? "none")} ${clean(x.rule ?? "none")} ${clean(x.decision_id)} ${x.kind}${x.label ? ` [${x.label}]` : ""}`);
+    if (rc.review.length === 0) L.push("    none");
+  }
   return L.join("\n");
 }
 
 function main(argv) {
   const files = [];
-  let json = false, priceFile = null;
+  let json = false, priceFile = null, since = null;
   for (let i = 0; i < argv.length; i++) {
     if (argv[i] === "--json") json = true;
     else if (argv[i] === "--price-table") priceFile = argv[++i];
-    else if (argv[i] === "-h" || argv[i] === "--help") { console.log("usage: jev-report [--json] [--price-table file.json] [ledger.jsonl ...]"); return 0; }
+    else if (argv[i] === "--since") {
+      since = parseSince(argv[++i]);
+      if (since === null) { console.error("jev-report: --since must be an ISO date (YYYY-MM-DD) or timestamp"); return 2; }
+    }
+    else if (argv[i] === "-h" || argv[i] === "--help") { console.log("usage: jev-report [--json] [--since <ISO date|YYYY-MM-DD>] [--price-table file.json] [ledger.jsonl ...]"); return 0; }
     else files.push(argv[i]);
   }
   const envErr = files.length ? null : ledgerEnvError();
@@ -242,9 +309,11 @@ function main(argv) {
   for (const f of inputs) if (!existsSync(f)) { console.error(`jev-report: no such file: ${f}`); return 1; }
   let priceTable = null;
   if (priceFile) { try { priceTable = JSON.parse(readFileSync(priceFile, "utf8")); } catch { console.error("jev-report: price table is not valid JSON"); return 2; } }
-  const { decisions, outcomes, skipped } = readLedgerFiles(inputs);
-  const report = buildReport(decisions, outcomes, { priceTable });
-  console.log(json ? JSON.stringify({ ...report, skipped_lines: skipped }, null, 2) : renderText(report, { skipped, files: inputs }));
+  // a rotated generation is closed at its stamp: when that is before --since every row in it is older too, so it is not even read
+  const read = since === null ? inputs : inputs.filter((f) => { const at = rotatedAt(f); return at === null || at >= since; });
+  const { decisions, outcomes, skipped } = readLedgerFiles(read);
+  const report = buildReport(decisions, outcomes, { priceTable, since });
+  console.log(json ? JSON.stringify({ ...report, skipped_lines: skipped }, null, 2) : renderText(report, { skipped, files: read }));
   return 0;
 }
 

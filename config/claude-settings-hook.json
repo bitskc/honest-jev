@@ -56,6 +56,30 @@
         ]
       }
     ],
+    "PostToolUse": [
+      {
+        "matcher": "Bash|Read|NotebookRead|Grep",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "$HOME/.local/share/honest-jev/hooks/jev-guard-hook.sh",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "PostToolUseFailure": [
+      {
+        "matcher": "Bash|Read|NotebookRead|Grep",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "$HOME/.local/share/honest-jev/hooks/jev-guard-hook.sh",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
     "Stop": [
       {
         "hooks": [

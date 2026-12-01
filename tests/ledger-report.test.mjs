@@ -6,7 +6,7 @@ import { mkdtempSync, writeFileSync, readFileSync, existsSync, symlinkSync } fro
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
-import { buildReport, renderText, readLedgerFiles, ledgerFiles, ledgerEnvError } from "../scripts/jev-report.mjs";
+import { buildReport, renderText, readLedgerFiles, ledgerFiles, ledgerEnvError, parseSince, rotatedAt } from "../scripts/jev-report.mjs";
 import { hasDecision } from "../scripts/jev-outcome.mjs";
 
 const REPORT = new URL("../scripts/jev-report.mjs", import.meta.url).pathname;
@@ -274,4 +274,119 @@ test("a relative JEV_LEDGER is refused with a message and exit 2; absolute, off,
   assert.equal(ledgerEnvError({ JEV_LEDGER: "/abs/ledger.jsonl" }), null);
   assert.equal(ledgerEnvError({ JEV_LEDGER: "OFF" }), null);
   assert.equal(ledgerEnvError({}), null);
+});
+
+// ── PR-2 (shrink plan §1.9): would_have over all rows, the new ask labels, --since, real catches ───────────────────────────────────────────────────
+
+test("would_have is tallied over ALL decision rows: an enforced converted allow counts, and the shadow section keeps its own filter", () => {
+  const d = [
+    row({ would_have: "ask", rule: "R7-destructive" }), row({ would_have: "ask", rule: "R10-general-risk", decided_by: "fail_open", fail_reason: "no_upstream" }),
+    row({ would_have: "ask", fail_reason: "oversize", decided_by: "fail_open" }), row({ decision: "block", enforced: false, would_have: "block", rule: "R1-secret-exposure" }), row(),
+  ];
+  const o = rep(d).observed;
+  assert.deepEqual(o.would_have, { count: 4, by_value: { ask: 3, block: 1 }, by_rule: { "R7-destructive": 1, "R10-general-risk": 1, none: 1, "R1-secret-exposure": 1 }, enforced: 3 });
+  assert.deepEqual(o.not_enforced, { count: 1, would_have: { block: 1 } }); // the shadow section is unchanged: only enforced:false rows
+  const text = renderText(rep(d));
+  assert.match(text, /^  not enforced:   1 \(would have: block=1\)$/m);
+  assert.match(text, /^  would have asked, all rows: 4 \(ask=3, block=1; 3 of them enforced allows; by rule: .*R7-destructive=1.*\)$/m);
+});
+
+test("ask outcomes: no_ui_allowed never counts as answered; asked_ran does, as answered by running", () => {
+  const asks = Array.from({ length: 5 }, () => row({ decision: "ask", rule: "R7-destructive" }));
+  const r = rep(asks, [
+    outcome(asks[0].decision_id, "approved", null, "host_observed"), outcome(asks[1].decision_id, "denied", null, "host_observed"),
+    outcome(asks[2].decision_id, "no_ui_allowed", null, "host_observed"), outcome(asks[3].decision_id, "no_ui", null, "host_observed"),
+    outcome(asks[4].decision_id, "asked_ran", null, "host_observed"),
+  ]);
+  const a = r.outcome_linked.ask;
+  assert.equal(a.n, 5);
+  assert.deepEqual(a.labels, { approved: 1, denied: 1, no_ui_allowed: 1, no_ui: 1, asked_ran: 1 });
+  assert.deepEqual([a.approved.k, a.approved.n], [2, 3]); // answered = approved, denied, asked_ran; the two machine answers are out
+  assert.deepEqual(a.by_rule, { "R7-destructive": { n: 3, approved: 2 } });
+  const text = renderText(r);
+  assert.match(text, /approved or ran 66\.7% \(2\/3\) low n of answered \(no_ui and no_ui_allowed excluded; asked_ran counts as answered\)/);
+  assert.match(text, /a declined Claude Code ask fires no event/);
+  // machine-allowed asks alone must not inflate the approved rate (the §1.9 P2-1 bug): with only no_ui_allowed there is no answered row
+  const only = rep(asks.slice(0, 2), asks.slice(0, 2).map((x) => outcome(x.decision_id, "no_ui_allowed", null, "host_observed"))).outcome_linked.ask;
+  assert.deepEqual([only.approved.k, only.approved.n], [0, 0]);
+});
+
+test("a caught/noise review label never hides the ask outcome, and the ask outcome never hides the review", () => {
+  const a = row({ decision: "ask", host: "claude-code", rule: "R7-destructive" });
+  const r = rep([a], [outcome(a.decision_id, "asked_ran", null, "host_observed", "2026-11-12T11:00:00Z"), outcome(a.decision_id, "caught", null, "self_reported", "2026-11-12T12:00:00Z"), outcome(a.decision_id, "noise", null, "self_reported", "2026-11-12T13:00:00Z")]);
+  assert.deepEqual(r.outcome_linked.ask.labels, { asked_ran: 1 }); // still the ask outcome
+  assert.equal(r.outcome_linked.outcome_rows, 1);
+  assert.equal(r.outcome_linked.orphan_outcome_rows, 0);
+});
+
+const T = (day, hh = "10") => `2026-11-${day}T${hh}:00:00Z`;
+test("--since keeps rows at or after the date; a date alone is 00:00 UTC; an unreadable ts is dropped; outcomes of dropped rows are not orphans", () => {
+  const old = row({ ts: T("19", "23"), decision: "ask" }), edge = row({ ts: T("20", "00") }), late = row({ ts: T("21") }), nots = row({ ts: null });
+  const r = rep([old, edge, late, nots], [outcome(old.decision_id, "approved", null, "host_observed")], { since: parseSince("2026-11-20") });
+  assert.equal(r.observed.decisions, 2);
+  assert.equal(r.outcome_linked.orphan_outcome_rows, 0);
+  assert.equal(r.outcome_linked.outcome_rows, 0);
+  assert.equal(r.real_catches.rows_dropped_by_since, 2);
+  assert.equal(r.real_catches.since, "2026-11-20T00:00:00.000Z");
+  assert.equal(rep([old]).real_catches, undefined); // no --since: no section, nothing dropped
+  assert.equal(parseSince("2026-11-20T10:30:00Z"), Date.parse("2026-11-20T10:30:00Z"));
+  assert.equal(parseSince("2026-11-20T10:30"), Date.parse("2026-11-20T10:30:00Z")); // no zone: UTC
+  for (const bad of ["", "yesterday", "2026-13-40x", "11/20/2026", "2026-11-20 10:00", undefined]) assert.equal(parseSince(bad), null, String(bad));
+});
+
+test("real catches: enforced blocks and approved/ran asks per host/rule, a content-free review list, caught/noise tallies", () => {
+  const b1 = row({ ts: T("21"), decision: "block", rule: "R1-secret-exposure", host: "claude-code" });
+  const b2 = row({ ts: T("22"), decision: "block", rule: "R5-sudo", host: "omp" });
+  const shadow = row({ ts: T("22", "11"), decision: "block", enforced: false, would_have: "block", rule: "R5-sudo", host: "omp" }); // not a catch: it ran
+  const a1 = row({ ts: T("23"), decision: "ask", rule: "R7-destructive", host: "omp" }), a2 = row({ ts: T("24"), decision: "ask", rule: "R7-destructive", host: "claude-code" });
+  const a3 = row({ ts: T("25"), decision: "ask", rule: "R7-destructive", host: "omp" }), a4 = row({ ts: T("26"), decision: "ask", rule: "R7-destructive", host: "omp" });
+  const old = row({ ts: T("10"), decision: "block", rule: "R1-secret-exposure", host: "omp" });
+  const plain = row({ ts: T("27") });
+  const outs = [outcome(a1.decision_id, "approved", null, "host_observed"), outcome(a2.decision_id, "asked_ran", null, "host_observed"), outcome(a3.decision_id, "denied", null, "host_observed"), // a3 denied, a4 no outcome: neither is a catch
+    outcome(b1.decision_id, "caught"), outcome(a1.decision_id, "noise"), outcome(b2.decision_id, "noise", null, "self_reported", "2026-11-22T10:00:00Z"), outcome(b2.decision_id, "caught", null, "self_reported", "2026-11-22T12:00:00Z")];
+  const rc = rep([b1, b2, shadow, a1, a2, a3, a4, old, plain], outs, { since: parseSince("2026-11-20") }).real_catches;
+  assert.deepEqual(rc.blocks, { n: 2, by_host_rule: { "claude-code/R1-secret-exposure": 1, "omp/R5-sudo": 1 } });
+  assert.deepEqual(rc.approved_asks, { n: 2, by_host_rule: { "omp/R7-destructive": 1, "claude-code/R7-destructive": 1 } });
+  assert.deepEqual(rc.labels, { caught: 2, noise: 1, unlabelled: 1 }); // b1 caught, b2 latest caught, a1 noise, a2 unlabelled
+  assert.deepEqual(rc.review.map((x) => [x.ts, x.host, x.rule, x.decision_id, x.kind, x.label]), [
+    [T("21"), "claude-code", "R1-secret-exposure", b1.decision_id, "block", "caught"], [T("22"), "omp", "R5-sudo", b2.decision_id, "block", "caught"],
+    [T("23"), "omp", "R7-destructive", a1.decision_id, "ask", "noise"], [T("24"), "claude-code", "R7-destructive", a2.decision_id, "ask", null]]);
+  for (const x of rc.review) assert.deepEqual(Object.keys(x), ["ts", "host", "rule", "decision_id", "kind", "label"]); // ids and words only, never a command
+  const text = renderText(rep([b1, b2, a1, a2], outs, { since: parseSince("2026-11-20") }));
+  assert.match(text, /^REAL CATCHES since 2026-11-20T00:00:00\.000Z /m);
+  assert.match(text, /^  reviewed:         caught=2 noise=1 unlabelled=1 /m);
+  assert.ok(text.includes(`    ${T("21")} claude-code R1-secret-exposure ${b1.decision_id} block [caught]`));
+  assert.ok(text.includes(`    ${T("24")} claude-code R7-destructive ${a2.decision_id} ask\n`) || text.endsWith(`${a2.decision_id} ask`));
+  assert.doesNotMatch(renderText(rep([b1])), /REAL CATCHES/);
+});
+
+test("CLI: --since filters rows and skips a rotated generation closed before the date; a bad --since exits 2", () => {
+  const cur = file("since.jsonl", [row({ ts: T("21"), decision: "block", rule: "R5-sudo", host: "omp" })]);
+  file("since.jsonl.20261105T100000000001Z-1", [row({ ts: T("05"), decision: "block", rule: "R1-secret-exposure", host: "omp" })]); // closed 2026-11-05
+  file("since.jsonl.20261125T100000000001Z-2", [row({ ts: T("24"), decision: "block", rule: "R1-secret-exposure", host: "omp" })]); // closed 2026-11-25
+  const env = { PATH: process.env.PATH, HOME: dir, JEV_LEDGER: cur };
+  const all = spawnSync("node", [REPORT], { encoding: "utf8", env });
+  assert.match(all.stdout, /3 decision\(s\) from 3 file\(s\)/);
+  assert.doesNotMatch(all.stdout, /REAL CATCHES/);
+  const out = spawnSync("node", [REPORT, "--since", "2026-11-20"], { encoding: "utf8", env });
+  assert.equal(out.status, 0);
+  assert.match(out.stdout, /2 decision\(s\) from 2 file\(s\)/); // the generation closed 11-05 is not read
+  assert.match(out.stdout, /enforced blocks:  2 /);
+  const js = JSON.parse(spawnSync("node", [REPORT, "--json", "--since", "2026-11-22"], { encoding: "utf8", env }).stdout);
+  assert.equal(js.observed.decisions, 1); assert.equal(js.real_catches.blocks.n, 1);
+  for (const bad of [["--since", "soon"], ["--since"]]) {
+    const r = spawnSync("node", [REPORT, ...bad], { encoding: "utf8", env });
+    assert.equal(r.status, 2, bad.join(" ")); assert.match(r.stderr, /--since must be an ISO date/);
+  }
+  assert.equal(rotatedAt("x.jsonl.20261105T100000000001Z-1"), Date.UTC(2026, 10, 5, 10, 0, 0));
+  assert.equal(rotatedAt("x.jsonl"), null);
+});
+
+test("jev-outcome accepts the new labels (no_ui_allowed, asked_ran, caught, noise) and the report reads them", () => {
+  const a = row({ decision: "ask" });
+  const f = file("o4.jsonl", [a]);
+  for (const label of ["no_ui_allowed", "asked_ran", "caught", "noise"]) assert.equal(spawnSync("node", [OUTCOME, a.decision_id, label, "--ledger", f], { encoding: "utf8" }).status, 0, label);
+  const { decisions, outcomes } = readLedgerFiles([f]);
+  assert.equal(outcomes.length, 4);
+  assert.deepEqual(rep(decisions, outcomes).outcome_linked.ask.labels, { asked_ran: 1 }); // the latest ask outcome; caught/noise are the review
 });

@@ -191,7 +191,9 @@ class Env(object):
 
     def __init__(self, **extra):
         self.home = tempfile.mkdtemp(dir=TMP)
-        self.env = {"PATH": os.environ["PATH"], "HOME": self.home, "SSL_CERT_FILE": CERT, **extra}
+        # JEV_GUARD_MODEL=on: this file tests the server path behind the local rules (fingerprint trust, notices, down window, unclear commands);
+        # the default, model off, is tests/test_shrink_hooks.py. A test of the default passes JEV_GUARD_MODEL=None.
+        self.env = {"PATH": os.environ["PATH"], "HOME": self.home, "SSL_CERT_FILE": CERT, "JEV_GUARD_MODEL": "on", **extra}
         self.ledger = os.path.join(self.home, ".local", "state", "jev", "ledger.jsonl")
 
     def run(self, stdin, **over):
@@ -474,7 +476,7 @@ class LocalRunnerFallsThroughToTheServer(unittest.TestCase):
         self.assertEqual((r["decided_by"], r["fail_reason"], r["source"]), ("fail_closed", "rule_error", "client"))
 
 
-DOWN_NOTICE = "Jev guard · OFF: local rules failed to run and no server is set (JEV_MCP_URL / JEV_MCP_TOKEN); commands are unchecked. Fix: run install.sh --doctor."
+DOWN_NOTICE = "Jev guard · OFF: local rules failed to run; commands are unchecked. Fix: run install.sh --doctor."
 
 
 class LocalRulesDidNotRun(unittest.TestCase):

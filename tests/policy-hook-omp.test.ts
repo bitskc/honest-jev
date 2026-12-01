@@ -64,6 +64,7 @@ const LAYERS = {
 process.env.JEV_MCP_URL = "https://worker-private.example.workers.dev/mcp";
 process.env.JEV_MCP_TOKEN = "stub-token";
 process.env.JEV_GUARD_LOCAL = "off"; // these tests are about the server path; the local rules are covered by tests/local-first-omp.test.ts
+process.env.JEV_GUARD_MODEL = "on"; // the server path is the model path, which is off by default (plan §2 PR-2)
 process.env.JEV_LEDGER = LEDGER;
 process.env.JEV_GUARD_ASK_NO_UI = "block";
 process.env.STUB_GH_ARGV = ARGV_LOG;
@@ -168,6 +169,26 @@ test("no UI: the ask blocks with the usual needs-approval text", async () => {
   expect(v.reason.split("\n")[0]).toBe("Jev policy · needs approval");
   expect(v.reason.endsWith("Next: don't retry as-is; ask the user.")).toBe(true);
   expect(rows().find((r) => r.label === "no_ui")?.decision_id).toBe(policyRows()[0].decision_id);
+});
+
+test("JEV_GUARD_MODEL unset: the policy path is unaffected (one kit_decide call, the ask stands); the guard makes no kit_guard_command call", async () => {
+  delete process.env.JEV_GUARD_MODEL;
+  try {
+    const v = await run(bash(MERGE), ctx(false));
+    expect(v.block).toBe(true);
+    expect(v.reason.split("\n")[0]).toBe("Jev policy · declined");
+    expect(decides().length).toBe(1);
+    expect(calls.filter((c) => c.name === "kit_guard_command").length).toBe(0);
+  } finally { process.env.JEV_GUARD_MODEL = "on"; }
+});
+
+test("no UI with JEV_GUARD_ASK_NO_UI=allow (the default): the policy ask lets the command through and the outcome is no_ui_allowed", async () => {
+  delete process.env.JEV_GUARD_ASK_NO_UI;
+  try {
+    expect(await run(bash(MERGE), ctx())).toBeUndefined();
+    expect(rows().find((r) => r.label === "no_ui_allowed")?.decision_id).toBe(policyRows()[0].decision_id);
+    expect(rows().some((r) => r.label === "no_ui")).toBe(false);
+  } finally { process.env.JEV_GUARD_ASK_NO_UI = "block"; }
 });
 
 test("guard ask with suggestion: confirm shows Safer: route; decline tells the agent not to retry the same command", async () => {

@@ -4,7 +4,14 @@
 // with source "self_reported" (this CLI is unauthenticated, so any process on the host, including the audited agent,
 // could run it: the report labels these outcomes self-reported).
 //   jev-outcome <decision_id> <label> [--tokens N] [--ledger <path>]
-//   labels the report understands: approved | denied | abandoned | no_ui (guard ask), followed | overridden (dispatch)
+//   labels the report understands:
+//     guard ask:  approved | denied | abandoned | no_ui | no_ui_allowed | asked_ran. The hooks write most of these themselves (host-observed):
+//                 omp writes approved/denied, and no_ui_allowed when nobody could answer an ask and it was allowed through (no_ui when
+//                 JEV_GUARD_ASK_NO_UI=block stopped it); Claude Code writes asked_ran when an asked command ran (PostToolUse or
+//                 PostToolUseFailure). A declined Claude ask fires neither event and stays unknown.
+//     catches:    caught | noise: your own verdict on a catch listed by `jev-report --since <date>` (a block or an approved ask); it never
+//                 replaces the ask outcome above
+//     dispatch:   followed | overridden
 // Exit: 0 written, 1 unknown decision_id (nothing appended), 2 bad input. Zero dependencies.
 import { closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, writeSync } from "node:fs";
 import { homedir } from "node:os";

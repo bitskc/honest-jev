@@ -278,6 +278,19 @@ test("defaultLevel: env beats config file beats off", () => {
   assert.equal(rt.defaultLevel(), "strict");
   assert.equal(fs.existsSync(path.join(d, ".jev-honest-active")), false);
 });
+test("normalizeStopGate/resolveStopGate: `on` is `both` (case/whitespace like the other names); invalid reads as unset; the level never arms it", () => {
+  const d = fresh();
+  for (const [v, want] of [["on", "both"], [" ON ", "both"], ["both", "both"], [" Verify ", "verify"], ["honest", "honest"], ["off", "off"], ["bogus", null], ["", null], [undefined, null], [1, null]]) assert.equal(rt.normalizeStopGate(v), want, JSON.stringify(v));
+  const saved = process.env.JEV_STOP_GATE;
+  try {
+    delete process.env.JEV_STOP_GATE; process.env.JEV_HONEST_DEFAULT_LEVEL = "strict";
+    assert.equal(rt.resolveStopGate(), "off");
+    fs.mkdirSync(path.join(d, "jev")); fs.writeFileSync(path.join(d, "jev", "config.json"), '{"stopGate":"on"}');
+    assert.equal(rt.resolveStopGate(), "both");
+    process.env.JEV_STOP_GATE = "verify"; assert.equal(rt.resolveStopGate(), "verify"); // env beats config
+    process.env.JEV_STOP_GATE = "bogus"; assert.equal(rt.resolveStopGate(), "both"); // invalid env falls through to config, as before
+  } finally { if (saved === undefined) delete process.env.JEV_STOP_GATE; else process.env.JEV_STOP_GATE = saved; }
+});
 test("activate/subagent: a config-default level is never persisted, so editing the config takes effect next session", () => {
   const d = fresh();
   freshXdg(); delete process.env.JEV_HONEST_DEFAULT_LEVEL;

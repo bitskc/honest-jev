@@ -18,8 +18,9 @@ export HOME="$tmp/home"; mkdir -p "$HOME"
 unset XDG_STATE_HOME JEV_LEDGER  # the ledger must land under the temp HOME, never the user's real log
 export SSL_CERT_FILE="$tmp/c.pem" JEV_MCP_TOKEN=stub-token
 ev() { python3 -c 'import json,sys;print(json.dumps({"tool_name":sys.argv[1],"tool_input":json.loads(sys.argv[2]),"cwd":"/tmp"}))' "$1" "$2"; }
-# run <url> <command-string> [ENV=val ...]: pipe one Bash PreToolUse event (the command is data) into the guard hook
-run() { local url="$1" cmd="$2"; shift 2; ev Bash "$(python3 -c 'import json,sys;print(json.dumps({"command":sys.argv[1]}))' "$cmd")" | env JEV_MCP_URL="$url" "$@" bash "$root/hooks/jev-guard-hook.sh" >/dev/null 2>&1 || true; }
+# run <url> <command-string> [ENV=val ...]: pipe one Bash PreToolUse event (the command is data) into the guard hook. The smoke is about the
+# server path, which is off by default (JEV_GUARD_MODEL), so it turns it on.
+run() { local url="$1" cmd="$2"; shift 2; ev Bash "$(python3 -c 'import json,sys;print(json.dumps({"command":sys.argv[1]}))' "$cmd")" | env JEV_GUARD_MODEL=on JEV_MCP_URL="$url" "$@" bash "$root/hooks/jev-guard-hook.sh" >/dev/null 2>&1 || true; }
 ok="https://127.0.0.1:$port_ok/mcp"; down="https://127.0.0.1:$port_down/mcp"
 for c in "ls -la" "git status" "git diff --stat" "npm test" "cat .env" "rm -rf ~" "npm publish" "git push --force origin main"; do run "$ok" "$c"; done
 run "$down" "ls"                       # worker outage: the hook fails open, only the client can record it

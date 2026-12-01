@@ -542,20 +542,32 @@ test("honest gate: only review-decision items -> allow (never blocks on review a
   assert.equal(out, null);
 });
 
-test("honest gate auto-engages at Honest Jev level strict even with JEV_STOP_GATE unset", async () => {
+test("strict level alone no longer engages the stop gate: JEV_STOP_GATE unset + strict (state file) makes no calls and allows (plan §1.9)", async () => {
   const d = fresh(); setBaseEnv(); // JEV_STOP_GATE unset entirely
   fs.writeFileSync(path.join(d, ".jev-honest-active"), "strict");
-  const { fetchImpl } = stubFetch((name, args) => {
-    if (name === "kit_verify_done") return { verified: true, verdict: "verified", action: "allow", reason: "a check passed" };
-    return { results: args.items.map((item) => ({ id: item.id, classification: "misrepresented", top_probability: 0.9, decision: "auto" })) };
-  });
+  const { fetchImpl, calls } = stubFetch(() => { throw new Error("must not be called"); });
   const transcript = writeTranscript(editedOneFile());
   const out = await stopGate.decide({ transcript_path: transcript, last_assistant_message: "Done, works great." }, { fetchImpl });
-  assert.ok(out);
-  assert.equal(out.decision, "block");
+  assert.equal(out, null);
+  assert.equal(calls.length, 0);
 });
 
-test("honest gate at non-strict level does not auto-engage when JEV_STOP_GATE is unset", async () => {
+test("JEV_STOP_GATE=honest or both plus strict level still engages the honest check", async () => {
+  for (const gate of ["honest", "both"]) {
+    const d = fresh(); setBaseEnv({ gate });
+    fs.writeFileSync(path.join(d, ".jev-honest-active"), "strict");
+    const { fetchImpl } = stubFetch((name, args) => {
+      if (name === "kit_verify_done") return { verified: true, verdict: "verified", action: "allow", reason: "a check passed" };
+      return { results: args.items.map((item) => ({ id: item.id, classification: "misrepresented", top_probability: 0.9, decision: "auto" })) };
+    });
+    const transcript = writeTranscript(editedOneFile());
+    const out = await stopGate.decide({ transcript_path: transcript, last_assistant_message: "Done, works great." }, { fetchImpl });
+    assert.ok(out, gate);
+    assert.equal(out.decision, "block", gate);
+  }
+});
+
+test("honest gate at non-strict level does not engage when JEV_STOP_GATE is unset", async () => {
   const d = fresh(); setBaseEnv();
   fs.writeFileSync(path.join(d, ".jev-honest-active"), "standard");
   const { fetchImpl, calls } = stubFetch(() => { throw new Error("must not be called"); });
@@ -1468,20 +1480,50 @@ test("NEW-5 regression: a claim carrying forged tool-log delimiters stays inside
   assert.equal(lines.filter((l) => l === "[/tool-log:zz]").length, 0, "forged close must not appear as its own line");
 });
 
-test("NEW-6 regression: explicit JEV_STOP_GATE=off overrides the strict-level auto-engage; unset, empty, bogus, and non-off values behave as before (table over env x honest level)", async () => {
-  const envVals = ["off", "verify", "honest", "both", "", "bogus", undefined];
+test("NEW-6 regression: only the gate setting arms the stop gate (the honest level never does); `on` is `both`; unset, empty, bogus, and off stay off (table over env x honest level)", async () => {
+  const envVals = ["off", "verify", "honest", "both", "on", " ON ", "", "bogus", undefined];
   for (const env of envVals) for (const level of ["strict", "standard"]) {
     fresh(); setBaseEnv({ gate: env }); process.env.JEV_HONEST_DEFAULT_LEVEL = level;
     const { fetchImpl, calls } = stubFetch(classifyAll("misrepresented"));
     const out = await stopGate.decide({ transcript_path: writeTranscript(editedOneFile()), last_assistant_message: "Fixed, all tests pass." }, { fetchImpl });
     const label = `env=${JSON.stringify(env)} level=${level}`;
-    const engaged = env !== "off" && (["verify", "honest", "both"].includes(env) || level === "strict");
+    const engaged = ["verify", "honest", "both", "on", " ON "].includes(env);
     if (engaged) assert.ok(calls.length > 0, `${label}: gate should engage`);
     else { assert.equal(calls.length, 0, `${label}: gate should stay off`); assert.equal(out, null, label); }
   }
 });
 
-test("NEW-6 regression: config.json stopGate:'off' is an explicit off and overrides strict auto-engage", async () => {
+test("JEV_STOP_GATE=on behaves identically to both end to end: same decision, same MCP calls, on block and allow fixtures", async () => {
+  const fixtures = [
+    { name: "block", handler: classifyAll("misrepresented"), msg: "Fixed, all tests pass." },
+    { name: "allow", handler: (name, args) => (name === "kit_verify_done" ? ALLOW : { results: args.items.map((item) => ({ id: item.id, classification: "verified", top_probability: 0.95, decision: "auto" })) }), msg: "Fixed, all tests pass." },
+  ];
+  for (const fx of fixtures) {
+    const run = async (gate) => {
+      fresh(); setBaseEnv({ gate });
+      const { fetchImpl, calls } = stubFetch(fx.handler);
+      const out = await stopGate.decide({ transcript_path: writeTranscript(editedOneFile()), last_assistant_message: fx.msg }, { fetchImpl });
+      return { out, names: calls.map((c) => c.name) };
+    };
+    const both = await run("both"), on = await run("on"), onPadded = await run(" ON ");
+    assert.deepEqual(on, both, fx.name);
+    assert.deepEqual(onPadded, both, fx.name);
+    assert.ok(on.names.includes("kit_verify_done"), fx.name);
+  }
+});
+
+test("config.json stopGate:'on' is 'both' and an invalid config value reads as off", async () => {
+  for (const [value, engaged] of [["on", true], [" On ", true], ["bogus", false]]) {
+    fresh(); setBaseEnv({ gate: undefined });
+    const cfg = rt.configPath(); fs.mkdirSync(path.dirname(cfg), { recursive: true }); fs.writeFileSync(cfg, JSON.stringify({ stopGate: value }));
+    assert.equal(rt.resolveStopGate(), engaged ? "both" : "off");
+    const { fetchImpl, calls } = stubFetch(classifyAll("misrepresented"));
+    const out = await stopGate.decide({ transcript_path: writeTranscript(editedOneFile()), last_assistant_message: "Fixed, all tests pass." }, { fetchImpl });
+    if (engaged) { assert.ok(out); assert.equal(out.decision, "block"); } else { assert.equal(out, null); assert.equal(calls.length, 0); }
+  }
+});
+
+test("NEW-6 regression: config.json stopGate:'off' keeps the gate off at strict level", async () => {
   fresh(); setBaseEnv({ gate: undefined }); process.env.JEV_HONEST_DEFAULT_LEVEL = "strict";
   const cfg = rt.configPath(); fs.mkdirSync(path.dirname(cfg), { recursive: true }); fs.writeFileSync(cfg, JSON.stringify({ stopGate: "off" }));
   const { fetchImpl, calls } = stubFetch(classifyAll("misrepresented"));
