@@ -729,6 +729,30 @@ test("I48: after rm's real `--` a bare here-string content is never an option; b
   for (const c of ["rm <<< -rf ~", "rm <<< -rf -- ~", "rm -rf -- <<< ~", "rm -rf ~ -- <<< x"]) await blockRoot(c);
 });
 
+test("I53: a `--` that is a redirect target or follows a xargs/parallel replace string is not rm's end-of-options", async () => {
+  // bash: the redirect eats `--`; under xargs the content fills the placeholder and runs `rm -rf -- ~`
+  for (const c of [
+    "rm 2> -- <<< -rf ~", "xargs rm 2> -- <<< -rf ~", "rm > -- <<< -rf ~", "rm < -- <<< -rf ~",
+    "xargs -I{} rm {} -- ~ <<< -rf", "xargs -i rm {} -- ~ <<< -rf", "xargs -IX rm X -- ~ <<< -rf", "xargs --replace rm {} -- ~ <<< -rf",
+    "parallel rm {} -- ~ <<< -rf", "xargs --replace=Q rm Q -- ~ <<< -rf", "xargs -I{} rm {} -- / <<< -rf",
+  ]) await blockRoot(c); // the bare reading blocks, as the same rows did before F27
+  await blockRoot("echo -rf | xargs -I{} rm {} -- /"); // control: unchanged
+  await blockRoot("rm 2> -- -rf ~"); // a redirect-target `--` no longer hides the option behind it
+  await blockRoot("rm &> -- <<< -rf ~"); // `&>` is a redirect operator too
+  await blockRoot("rm &> -- -rf ~");
+  await blockRoot("xargs -I X rm X -- ~ <<< -rf"); // the spaced `-I X` names the placeholder
+  for (const c of ["xargs -I{} rm {} -- x <<< -rf", "rm -- <<< -rf ~", "xargs rm -- <<< -rf ~", "rm '>' -- -rf ~", "rm -- -rf -- ~"]) await allowWould(c); // no root, a real `--` with no placeholder, a quoted `'>'` that is a file name, or the first `--` ends the options (the later `--` is an operand)
+});
+
+test("I53: many replace strings, words before `--` and here-strings stay linear", async () => {
+  // the first version rescanned every word before `--` against every replace string for each bare `<<<` (cubic: 56 s at 17 KB, and the hook's 1.5 s timeout let a trailing `rm -rf ~` through)
+  const c = "xargs" + " -I x".repeat(300) + " rm" + " a".repeat(1200) + " --" + " <<< y".repeat(700) + " ; rm -rf ~";
+  const t = cpuNow();
+  await blockRoot(c);
+  const ms = cpuNow() - t;
+  assert.ok(ms < 1000, `${c.length} chars: ${ms.toFixed(0)} ms CPU`); // measured ~30 ms; the cubic rescan took ~3 s
+});
+
 test("I50: a here-string operator with no word after it names nothing and never throws", async () => {
   for (const c of ["rm -rf ~ <<<", "rm -rf / 0<<<", "xargs rm -rf ~ <<<", "rm -r ~ 2<<<"]) await blockRoot(c); // the bound `i + 1 < argv.length`
   await allowClean("rm -rf <<<");
