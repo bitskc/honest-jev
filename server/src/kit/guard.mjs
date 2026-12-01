@@ -3544,16 +3544,18 @@ function rdHit(seg, home, depth = 0, segments = [seg], cwd = "") {
   const attached = [];
   const bare = [];
   let dd = -1; // index in args of the real `--`
+  let replSeen = false; // a replace string occurs in a word before the real `--` (checked once per word, not per here-string: the rescan was cubic)
   for (let i = 0; i < argsRaw.length; i++) {
     const src = raws?.[i] ?? argsRaw[i];
     if (BARE_HERE_RE.test(src)) {
       // after a real `--` that no replace string precedes, a content is an operand only
-      const after = dd >= 0 && !args.slice(0, dd).some((a) => repl.some((r) => a.includes(r)));
+      const after = dd >= 0 && !replSeen;
       if (i + 1 < argsRaw.length) (after ? attached : bare).push(rdUnquote(argsRaw[++i]));
     } else if (ATTACHED_HERE_RE.test(src)) attached.push(rdUnquote(argsRaw[i].replace(ATTACHED_HERE_RE, "")));
     else {
       const w = rdUnquote(argsRaw[i]);
       if (w === "--" && dd < 0 && !(i > 0 && BARE_REDIR_RE.test(raws?.[i - 1] ?? argsRaw[i - 1]))) dd = args.length;
+      else if (dd < 0 && !replSeen && repl.some((r) => w.includes(r))) replSeen = true;
       args.push(w);
     }
   }
