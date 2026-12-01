@@ -191,7 +191,9 @@ class Env(object):
 
     def __init__(self, **extra):
         self.home = tempfile.mkdtemp(dir=TMP)
-        self.env = {"PATH": os.environ["PATH"], "HOME": self.home, "SSL_CERT_FILE": CERT, **extra}
+        # JEV_GUARD_MODEL=on: this file tests the server path behind the local rules (fingerprint trust, notices, down window, unclear commands);
+        # the default, model off, is tests/test_shrink_hooks.py. A test of the default passes JEV_GUARD_MODEL=None.
+        self.env = {"PATH": os.environ["PATH"], "HOME": self.home, "SSL_CERT_FILE": CERT, "JEV_GUARD_MODEL": "on", **extra}
         self.ledger = os.path.join(self.home, ".local", "state", "jev", "ledger.jsonl")
 
     def run(self, stdin, **over):
@@ -474,7 +476,7 @@ class LocalRunnerFallsThroughToTheServer(unittest.TestCase):
         self.assertEqual((r["decided_by"], r["fail_reason"], r["source"]), ("fail_closed", "rule_error", "client"))
 
 
-DOWN_NOTICE = "Jev guard · OFF: local rules failed to run and no server is set (JEV_MCP_URL / JEV_MCP_TOKEN); commands are unchecked. Fix: run install.sh --doctor."
+DOWN_NOTICE = "Jev guard · OFF: local rules failed to run; commands are unchecked. Fix: run install.sh --doctor."
 
 
 class LocalRulesDidNotRun(unittest.TestCase):
@@ -1102,6 +1104,133 @@ class NoticeMarker(unittest.TestCase):
                     os.environ.pop(k, None)
                 else:
                     os.environ[k] = v
+
+
+LOCAL_OFF_NOTICE = "Jev guard · JEV_GUARD_LOCAL=off: every command goes to the server to be judged (model path on)."
+
+
+class LocalOffUsesTheModelPath(unittest.TestCase):
+    """JEV_GUARD_LOCAL=off with a server configured sends every call to the server whatever JEV_GUARD_MODEL says (main's behaviour; the model
+    path is on by itself), with ONE fixed notice per session. With no server nothing judges, and nothing is said."""
+
+    def env(self, **extra):
+        return Env(JEV_GUARD_MODEL=None, JEV_GUARD_LOCAL="off", **extra)  # the model path is NOT switched on by JEV_GUARD_MODEL
+
+    def test_the_server_denies_what_the_local_rules_would_have_denied_and_the_notice_comes_once_per_session(self):
+        port = stub()
+        e = self.env(**server_env(port))
+        p, _ = e.run(event("Bash", {"command": "cat .env"}, session="s-A"))
+        out = json.loads(p.stdout)
+        self.assertEqual(out["hookSpecificOutput"]["permissionDecision"], "deny")
+        self.assertEqual(out["systemMessage"], LOCAL_OFF_NOTICE)
+        self.assertEqual((e.rows()[0]["source"], e.rows()[0]["decision"], e.rows()[0]["decided_by"]), ("server", "block", "prefilter"))  # the stub answered
+        p2, _ = e.run(event("Bash", {"command": "cat .env"}, session="s-A"))  # the same command again, same session
+        self.assertEqual(decision_of(p2), "deny")
+        self.assertNotIn("systemMessage", json.loads(p2.stdout))
+        p3, _ = e.run(event("Bash", {"command": "ls"}, session="s-A"))  # a different command: still once per session
+        self.assertEqual(decision_of(p3), "none")
+        self.assertEqual(p3.stdout, "")
+        self.assertEqual(sorted((r["source"], r["decision"]) for r in e.rows()), [("server", "allow"), ("server", "block"), ("server", "block")])
+        self.assertEqual(e.markers(), ["notice-local-off-s-A"])
+        p4, _ = e.run(event("Bash", {"command": "cat .env"}, session="s-B"))  # a new session hears it once more
+        self.assertEqual(json.loads(p4.stdout)["systemMessage"], LOCAL_OFF_NOTICE)
+        self.assertEqual(e.markers(), ["notice-local-off-s-A", "notice-local-off-s-B"])
+
+    def test_the_server_is_called_for_every_kind_of_command_the_local_rules_decide(self):
+        for tool, ti, word in (("Bash", {"command": "cat .env"}, "deny"), ("Bash", {"command": "rm -rf ~"}, "deny"), ("Bash", {"command": "env | grep -i key"}, "deny"),
+                               ("Read", {"file_path": "/home/u/proj/.env"}, "deny"), ("Bash", {"command": "ls"}, "none")):
+            with self.subTest(tool=tool, ti=ti):
+                e = self.env(**server_env(stub()))
+                p, _ = e.run(event(tool, ti))
+                self.assertEqual(decision_of(p), word)
+                self.assertEqual(e.rows()[0]["source"], "server")
+                self.assertEqual(message_of(p), LOCAL_OFF_NOTICE)
+
+    def test_a_server_that_cannot_be_reached_is_called_and_the_notice_still_comes_once(self):
+        e = self.env(**server_env(LISTENER.port))
+        before = LISTENER.count
+        p, _ = e.run(event("Bash", {"command": "ls"}))
+        self.assertGreater(LISTENER.count, before)  # positive control: this setup does reach for the server
+        self.assertEqual((decision_of(p), message_of(p)), ("none", LOCAL_OFF_NOTICE))
+        p, _ = e.run(event("Bash", {"command": "ls"}))
+        self.assertEqual(p.stdout, "")
+
+    def test_no_server_configured_is_the_users_choice_an_allow_with_no_notice_and_no_server_call(self):
+        before = LISTENER.count
+        for extra in ({}, {"JEV_MCP_URL": "http://127.0.0.1:%d/mcp" % LISTENER.port, "JEV_MCP_TOKEN": "t"}, {"JEV_MCP_URL": url(LISTENER.port)}, {"JEV_MCP_TOKEN": "t"}):
+            with self.subTest(extra=sorted(extra)):
+                e = self.env(**extra)
+                p, _ = e.run(event("Bash", {"command": "cat .env"}))
+                self.assertEqual((decision_of(p), p.stdout), ("none", ""))
+                (r,) = e.rows()
+                self.assertEqual((r["decision"], r["decided_by"], r["fail_reason"], r["enforced"], r["source"]), ("allow", "fail_open", "client_config", True, "client"))
+                self.assertEqual(e.markers(), [])
+        self.assertEqual(LISTENER.count, before)
+
+    def test_without_the_off_switch_nothing_changes_and_there_is_no_notice(self):
+        port = stub()
+        e = Env(JEV_GUARD_MODEL=None, **server_env(port))
+        p, _ = e.run(event("Bash", {"command": "cat .env"}))
+        self.assertEqual(decision_of(p), "deny")
+        self.assertNotIn("systemMessage", json.loads(p.stdout))
+        self.assertEqual(e.rows()[0]["source"], "client")  # the local rules decided
+
+    def test_model_on_and_local_off_is_the_explicit_form_of_the_same_thing_and_needs_no_flip_notice(self):
+        e = Env(JEV_GUARD_MODEL="on", JEV_GUARD_LOCAL="off", **server_env(stub()))
+        p, _ = e.run(event("Bash", {"command": "cat .env"}))
+        self.assertEqual(decision_of(p), "deny")
+        self.assertEqual(e.rows()[0]["source"], "server")
+        self.assertNotIn("systemMessage", json.loads(p.stdout))
+
+
+class FailOpenRowsKeepWouldHave(unittest.TestCase):
+    """JEV_GUARD_MODEL=on and the server cannot answer: the allow is the same one the local rules gave, and its row still says which rule flagged
+    it and that it would have asked (as the omp hook's rows do): never rule:null / would_have:null for a flagged or converted allow."""
+
+    CONVERTED = "git reset --hard HEAD~3"  # a soft ask the rules convert to allow + would_have:"ask" (decided_by prefilter)
+    MISMATCH = "b" * 64                    # a server fingerprint that is not ours: a local allow is then sent to the server
+
+    def assert_flagged(self, r, rule, reasons):
+        self.assertEqual((r["decision"], r["decided_by"], r["source"], r["rule"], r["enforced"], r["would_have"]), ("allow", "fail_open", "client", rule, True, "ask"))
+        self.assertIn(r["fail_reason"], reasons)
+
+    def test_no_server_configured_a_flagged_command_keeps_its_rule_and_would_have(self):
+        e = Env()  # model path on, no server: the flagged command's server step is client_config
+        p, _ = e.run(event("Bash", {"command": UNCLEAR}))
+        self.assertEqual(decision_of(p), "none")
+        self.assertTrue(message_of(p).startswith("Jev guard · no server"))
+        self.assert_flagged(e.rows()[0], "R10-general-risk", ("client_config",))
+
+    def test_server_down_a_flagged_command_keeps_its_rule_and_would_have(self):
+        e = Env(**server_env(LISTENER.port))
+        p, _ = e.run(event("Bash", {"command": UNCLEAR}))
+        self.assertEqual(decision_of(p), "none")
+        self.assert_flagged(e.rows()[0], "R10-general-risk", NETWORK_FAILURES)
+
+    def test_server_down_a_converted_allow_keeps_its_rule_and_would_have(self):
+        e = Env(**server_env(LISTENER.port))
+        seed_fp_cache(e, url(LISTENER.port), self.MISMATCH)  # the local allow cannot be trusted: it goes to the (dead) server
+        before = LISTENER.count
+        p, _ = e.run(event("Bash", {"command": self.CONVERTED}))
+        self.assertGreater(LISTENER.count, before)
+        self.assertEqual((decision_of(p), p.returncode), ("none", 0))
+        self.assert_flagged(e.rows()[0], "R7-destructive", NETWORK_FAILURES)
+
+    def test_a_server_down_window_keeps_it_for_the_converted_allow_that_stands_locally_too(self):
+        e = Env(**server_env(LISTENER.port))
+        seed_down(e, url(LISTENER.port), age=5, code="client_network")
+        before = LISTENER.count
+        p, _ = e.run(event("Bash", {"command": self.CONVERTED}))
+        self.assertEqual(LISTENER.count, before)  # no server call: the window is open
+        self.assert_flagged(e.rows()[0], "R7-destructive", ("client_network",))
+
+    def test_a_plain_allow_that_goes_to_a_dead_server_has_no_rule_and_no_would_have(self):
+        e = Env(**server_env(LISTENER.port))
+        seed_fp_cache(e, url(LISTENER.port), self.MISMATCH)
+        e.run(event("Bash", {"command": "ls"}))
+        r = e.rows()[0]
+        self.assertEqual((r["decision"], r["decided_by"], r["rule"], r["would_have"]), ("allow", "fail_open", None, None))
+        self.assertIn(r["fail_reason"], NETWORK_FAILURES)
 
 
 if __name__ == "__main__":

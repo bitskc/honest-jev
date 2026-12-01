@@ -3,7 +3,7 @@
 Append-only JSONL, one content-free record per decision, written by the party that knows what happened: the hook
 sees what the server cannot (client-side fail-open, the decision shadow mode did not enforce, a server rejection that
 became an `ask`). Stdlib only. Nothing here may change a hook's decision, exit status or latency in any way worth
-noticing, so every public function swallows every exception and returns False.
+noticing, so every public function swallows every exception and returns False (None for record_row).
 
 Rules this module enforces by construction:
   * content-free: a record is REBUILT from allow-list shapes; a value that does not fit its shape becomes null (it is
@@ -272,8 +272,9 @@ def append(row, path=None):
                 pass
 
 
-def record(tool, host, reply=None, **kw):
-    """Build and append one row. `reply` is the worker's parsed tool payload (may carry `record`)."""
+def record_row(tool, host, reply=None, **kw):
+    """Build and append one row; returns its decision_id, or None when it was not written. `reply` is the worker's parsed tool payload
+    (may carry `record`)."""
     try:
         rec = None
         source = kw.pop("source", None)
@@ -282,7 +283,26 @@ def record(tool, host, reply=None, **kw):
                 rec, source = reply["record"], source or "server"
             else:
                 rec, source = synth_from_reply(tool, reply), source or "client"
-        return append(build_row(rec, tool=tool, host=host, source=source or "client", **kw))
+        row = build_row(rec, tool=tool, host=host, source=source or "client", **kw)
+        return row["decision_id"] if append(row) else None
+    except Exception:
+        return None
+
+
+def record(tool, host, reply=None, **kw):
+    """record_row for callers that only need to know whether the row was written."""
+    return record_row(tool, host, reply, **kw) is not None
+
+
+def record_outcome(decision_id, label, path=None):
+    """Append one host-observed outcome row for a decision row this hook wrote: the allow-listed, content-free shape
+    {v, decision_id, label, ts, subagent_tokens, source} that scripts/jev-outcome.mjs and the omp hook write. Returns True if written."""
+    try:
+        if not (_UUID.match(decision_id) and _WORD.match(label)):
+            return False
+        now = time.time()
+        ts = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(now)) + ".%03dZ" % int((now % 1) * 1000)
+        return append({"v": VERSION, "decision_id": decision_id, "label": label, "ts": ts, "subagent_tokens": None, "source": "host_observed"}, path)
     except Exception:
         return False
 

@@ -15,6 +15,7 @@ const MARK = "ZXQ-HOSTILE-MARKER";
 process.env.JEV_MCP_URL = "https://worker-private.example.workers.dev/mcp";
 process.env.JEV_MCP_TOKEN = "stub-token";
 process.env.JEV_GUARD_LOCAL = "off"; // these tests are about the server path; the local rules are covered by tests/local-first-omp.test.ts
+process.env.JEV_GUARD_MODEL = "on"; // the server path is the model path, which is off by default (plan §2 PR-2)
 process.env.JEV_LEDGER = LEDGER;
 process.env.JEV_GUARD_ASK_NO_UI = "block";
 
@@ -93,13 +94,20 @@ test("a 4xx is ask/fail_closed/client_rejected", async () => {
   expect([rows()[0].decision, rows()[0].decided_by, rows()[0].fail_reason]).toEqual(["ask", "fail_closed", "client_rejected"]);
 });
 
-test("oversized command asks, stores no text", async () => {
+test("oversized command with no local reply (rules off here): asks, old row, stores no text, the server is never called (plan §1.6)", async () => {
   reset();
-  reply = rpc({});
-  const v = (await handler()(bash(`echo ${MARK}${"x".repeat(25000)}`), { cwd: "/tmp", hasUI: false })) as { block?: boolean };
-  expect(v?.block).toBe(true);
-  expect([rows()[0].decision, rows()[0].decided_by, rows()[0].fail_reason]).toEqual(["ask", "fail_closed", "oversize"]);
-  expect(readFileSync(LEDGER, "utf8")).not.toContain(MARK);
+  let sent = 0;
+  const fetchBefore = globalThis.fetch;
+  globalThis.fetch = (async () => { sent++; return rpc({})(); }) as typeof fetch;
+  try {
+    const v = (await handler()(bash(`echo ${MARK}${"x".repeat(25000)}`), { cwd: "/tmp", hasUI: false })) as { block?: boolean };
+    expect(v?.block).toBe(true);
+    expect(sent).toBe(0);
+    const r = rows().filter((x) => typeof x.tool === "string"); // decision rows (an ask also queues an outcome row)
+    expect(r.length).toBe(1);
+    expect([r[0].decision, r[0].decided_by, r[0].fail_reason, r[0].enforced, r[0].would_have]).toEqual(["ask", "fail_closed", "oversize", true, null]);
+    expect(readFileSync(LEDGER, "utf8")).not.toContain(MARK);
+  } finally { globalThis.fetch = fetchBefore; }
 });
 
 test("a hostile record cannot smuggle text: whitelist rebuild", async () => {

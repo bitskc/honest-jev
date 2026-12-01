@@ -4,9 +4,10 @@
 // tests pass") without ever calling kit_verify_done / jev_classify. This hook reads the Stop hook's own
 // transcript, reconstructs the evidence by hand, and calls those same tools itself.
 //
-// Opt-in: JEV_STOP_GATE env ('off'|'verify'|'honest'|'both') > ~/.config/jev/config.json {"stopGate": ...}
-// (see hooks/honest/jev-honest-runtime.js resolveStopGate/userConfigDir for the exact tiering) > off. A
-// fresh install never engages this hook until the user opts in.
+// Opt-in only: JEV_STOP_GATE env ('off'|'verify'|'honest'|'both'|'on'; 'on' is an alias for 'both') >
+// ~/.config/jev/config.json {"stopGate": ...} (see hooks/honest/jev-honest-runtime.js resolveStopGate/userConfigDir
+// for the exact tiering) > off. A fresh install never engages this hook until the user opts in, and the Honest Jev
+// "strict" level alone does not arm it (shrink plan §1.9, §2 PR-2): only the gate setting does.
 //
 //   verify: kit_verify_done on {task, final_message, file_changes, checks} — the same shape
 //           jev-verify-before-done/SKILL.md asks the model to send by hand. Always called (and its block
@@ -41,9 +42,7 @@
 //           to rely on, so as a narrower fallback "unverifiable" only blocks when kit_verify_done's own
 //           (always-computed) block signal corroborates it — "misrepresented" still blocks unconditionally
 //           either way, since it's an outright tool-log contradiction, not a disclosure question.
-//   both:   runs both; honest also auto-engages whenever the current Honest Jev level is "strict" and the gate is
-//           not explicitly "off" (env or config), even when JEV_STOP_GATE itself is unset. Strict already promises
-//           reply" in prose, so this is the same promise with a tool call behind it.
+//   both:   runs both (`on` is the same thing).
 //
 // Never blocks when this turn has no edits (nothing to verify or disclose; the gate reads only the edits since the
 // user's last real prompt; a Bash command that writes a project file counts as an edit). A stop that follows a block
@@ -1331,13 +1330,10 @@ async function decide(hookInput, opts) {
 
 async function decideInner(hookInput, { fetchImpl } = {}) {
   const hook = hookInput || {};
-  // Explicit off (env or config) wins over everything, including the strict-level auto-engage below.
-  if (rt.explicitStopGate() === 'off') { note('stop gate explicitly off'); return null; }
-
+  // Opt-in through the gate setting alone; the Honest Jev level (even strict) never arms the gate.
   const gate = rt.resolveStopGate();
-  const honestLevel = rt.readLevel() || rt.defaultLevel();
   const wantsVerify = gate === 'verify' || gate === 'both';
-  const wantsHonest = gate === 'honest' || gate === 'both' || honestLevel === 'strict';
+  const wantsHonest = gate === 'honest' || gate === 'both';
   if (!wantsVerify && !wantsHonest) return null; // opt-in: nothing engaged, don't even read the transcript
 
   if (!hook.transcript_path || !fs.existsSync(hook.transcript_path)) { note('no transcript'); return null; }

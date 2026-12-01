@@ -4,6 +4,7 @@
 set -u
 hook="$(cd "$(dirname "$0")/../hooks" && pwd)/jev-guard-hook.sh"
 : "${JEV_MCP_TOKEN:?set JEV_MCP_TOKEN}"; : "${JEV_MCP_URL:?set JEV_MCP_URL}"
+export JEV_GUARD_MODEL=on  # this script exercises the model path (the server verdicts below); it is off by default since the shrink
 tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' EXIT
 export JEV_LEDGER="$tmp/ledger.jsonl"  # decision rows go to a scratch file, never the user's real log
 pass=0; fail=0

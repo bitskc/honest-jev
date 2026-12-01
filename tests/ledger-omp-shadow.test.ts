@@ -10,6 +10,7 @@ const LEDGER = join(mkdtempSync(join(tmpdir(), "jev-omp-shadow-")), "ledger.json
 process.env.JEV_MCP_URL = "https://worker-private.example.workers.dev/mcp";
 process.env.JEV_MCP_TOKEN = "stub-token";
 process.env.JEV_GUARD_LOCAL = "off"; // these tests are about the server path; the local rules are covered by tests/local-first-omp.test.ts
+process.env.JEV_GUARD_MODEL = "on"; // the server path is the model path, which is off by default (plan §2 PR-2)
 process.env.JEV_LEDGER = LEDGER;
 process.env.JEV_GUARD_MODE = "shadow";
 globalThis.fetch = (async () => new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: { content: [{ type: "text", text: JSON.stringify({ decision: "block", rule: "R1-secret-exposure", reason: "r", decided_by: "prefilter" }) }] } }))) as typeof fetch;

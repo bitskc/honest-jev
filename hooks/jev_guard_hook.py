@@ -1,15 +1,26 @@
 #!/usr/bin/env python3
-"""PreToolUse hook for Claude Code (and Claude-Code-compatible agents).
+"""Claude Code hook for the guard: PreToolUse decides (and, for an ask, remembers it); PostToolUse and PostToolUseFailure only record
+that an asked command then ran (see "Outcome of an ask" below).
 
 Reads the hook JSON on stdin. The deterministic rules run LOCALLY first (hooks/jev-guard-local.mjs, one node process). A command the
 rules block or ask on is answered from the local result and never touches the network (being stricter than the server is safe).
-A command the rules ALLOW is trusted only when the rules on this machine are the rules the server runs: the rules fingerprint
-(hooks/jev-rules-fingerprint.mjs) is compared with the one the server reports on GET /health, cached for a few minutes in the state
-dir. When they differ, or the server's cannot be read (an older Worker, no network), the local allow is not final: the command goes to
-the server like any unclear one, and a notice says so once per session. A command the rules cannot settle without a model ("unclear")
-goes on to the jev-mcp server's `kit_guard_command` tool (MCP tools/call over streamable HTTP), and only if a server is configured.
-With no server there is nothing to compare against: the local rules decide alone and are unverified. When the lookup or the verification call
-fails with a network-class error the server is called down for 60 s: local allows then stand locally with no server call (see SERVER_DOWN_WINDOW).
+The local rules are the decision. The model path (JEV_GUARD_MODEL=on, off by default; the shrink plan's section 1.9) adds a server:
+a command the rules cannot settle without a model ("unclear") goes on to the jev-mcp server's `kit_guard_command` tool (MCP tools/call
+over streamable HTTP), and a command the rules ALLOW is trusted only when the rules on this machine are the rules the server runs: the
+rules fingerprint (hooks/jev-rules-fingerprint.mjs) is compared with the one the server reports on GET /health, cached for a few
+minutes in the state dir. When they differ, or the server's cannot be read (an older Worker, no network), the local allow is not final:
+the command goes to the server like any unclear one, and a notice says so once per session. With no server there is nothing to compare
+against: the local rules decide alone and are unverified. When the lookup or the verification call fails with a network-class error the
+server is called down for 60 s: local allows then stand locally with no server call (see SERVER_DOWN_WINDOW).
+With the model path OFF none of that runs: no /health fetch, no kit_guard_command, no trust notices. A command the rules flag but cannot
+judge (decided_by fail_open: an R10 flag, an ambiguous secret path) is allowed and its row says so (`would_have:"ask"`,
+fail_reason `no_upstream`: nobody was asked); an ask the shrunk rules convert to an allow carries the same `would_have:"ask"`.
+Oversize (shrink plan 1.6, whole-command): the local rules judge the WHOLE `command` up to LOCAL_COMMAND_CAP = 40000 chars (no prefix cut:
+padding cannot hide a pattern). Over the server schema cap (CAPS["command"] = 20000) the command is never sent to a server; block and ask stand,
+anything else is allowed with the row `fail_open` / `oversize` / `would_have:"ask"`. Over 40000 chars the rules are not run and the answer is
+an ask (fail closed): a block-class pattern is invisible only there. With no local reply (the rules could not run or ran out of time) an
+oversize command also asks. A `file_path` over 2000 chars is judged in full locally (it is an identifier; no server is involved when the
+model path is off) and is cut only for a server call.
 Prints Claude Code's PreToolUse decision JSON:
 
     allow -> no output, exit 0 (the normal permission flow continues)
@@ -18,11 +29,20 @@ Prints Claude Code's PreToolUse decision JSON:
 
 Fails OPEN: any error, timeout (default 2 s hard cap), missing token, non-200, or malformed reply
 exits 0 with no output. Set JEV_GUARD_DEBUG=1 to see why on stderr. If the local rules cannot run (no node, the rules
-not found, a crash, the time budget), the call falls through to the server path exactly as before.
-The first unclear command allowed because no server is configured prints a one-line `systemMessage` once per session. The same hook
-file can be edited by anything running as the same user, so none of this is a sandbox (README: "What it protects against").
+not found, a crash, the time budget) and the model path is on, the call falls through to the server path exactly as before; with it off
+the command is allowed unchecked and a one-line `systemMessage` says so once per session.
+With the model path on, the first unclear command allowed because no server is configured prints a one-line `systemMessage` once per
+session. The same hook file can be edited by anything running as the same user, so none of this is a sandbox (README: "What it protects against").
+
+Outcome of an ask (shrink plan 1.9): when the printed decision is `ask` and the event carries a `tool_use_id`, the ask's ledger row ids
+are kept (content-free, 0600, in the ledger's state dir, named from the sanitized id only) after the decision is out. The same script,
+wired on PostToolUse and PostToolUseFailure with the same matcher, finds that note by `tool_use_id`, deletes it (one event wins; a second
+finds nothing: no duplicate) and appends one `asked_ran` outcome row per id: the asked command ran, whether or not it succeeded. A
+declined ask fires neither event, so its outcome stays unknown. Those events print nothing and exit 0 whatever happens.
 
 Env:
+  JEV_GUARD_MODEL      on = the model path (kit_guard_command for unclear commands, the Worker fingerprint check of local allows, their
+                       notices); exactly `on` (trimmed, any case) turns it on, anything else or unset = off. Read on every call.
   JEV_MCP_TOKEN        bearer token; never hardcoded, never logged. Process environment, else ~/.config/jev/env.
   JEV_MCP_URL          deployed endpoint, e.g. https://<your-worker>.workers.dev/mcp. Same fallback.
   JEV_GUARD_TIMEOUT    seconds, default 2
@@ -30,7 +50,9 @@ Env:
   JEV_GUARD_ASK_AT     risk threshold sent as ask_at (server default 0.65)
   JEV_GUARD_HOME       the user's home dir to send as `home` (default $HOME)
   JEV_GUARD_DEBUG      1 = explain on stderr
-  JEV_GUARD_LOCAL      off = skip the local rules and send every call to the server (the pre-local-first behaviour). Default: on.
+  JEV_GUARD_LOCAL      off = skip the local rules and send every call to the server (the pre-local-first behaviour). With a server configured
+                       (https URL + token) this turns the model path on by itself, with a one-line notice once per session; with no server
+                       nothing judges the command (allowed, fail_open / client_config). Default: on.
   JEV_GUARD_LOCAL_TIMEOUT  seconds for the local rules process, default 1.5 (clamped to 0.1..1.5)
   JEV_GUARD_RULES      absolute path of a guard.mjs to use as the local rules (tests); default: the rules of this hook's own release
   JEV_POLICY_USER      user policy layer file (default $XDG_CONFIG_HOME/jev/policy.json). Only when it contains a `trigger` does the
@@ -131,17 +153,13 @@ def _ledger_alarm(_signum, _frame):
     raise _LedgerStalled()
 
 
-def led(reply=None, **kw):
-    """Append one ledger record. Never raises, never changes the decision. Runs under its own LEDGER_BUDGET alarm (it
-    replaces the guard's hard-timeout alarm) so a stalled write cannot hold the process. Callers emit the decision
-    before calling this (see emit), so a stall here cannot cost the decision."""
-    if _ledger is None or not _CTX["on"]:
-        return
+def _under_budget(fn):
+    """fn() under the LEDGER_BUDGET alarm: its result, or None when it raised or stalled. Never raises."""
+    result = None
     try:
-        kw.setdefault("latency_ms", (time.monotonic() - _CTX["t0"]) * 1000)
         signal.signal(signal.SIGALRM, _ledger_alarm)
         signal.setitimer(signal.ITIMER_REAL, LEDGER_BUDGET)
-        _ledger.record(kw.pop("tool", _CTX["tool"]), _CTX["host"], reply, **kw)
+        result = fn()
     except (_LedgerStalled, Exception):
         pass
     finally:
@@ -151,6 +169,17 @@ def led(reply=None, **kw):
             signal.setitimer(signal.ITIMER_REAL, 0)
         except Exception:
             pass
+    return result
+
+
+def led(reply=None, **kw):
+    """Append one ledger record and return its decision_id (None when nothing was written). Never raises, never changes the
+    decision. Runs under its own LEDGER_BUDGET alarm (it replaces the guard's hard-timeout alarm) so a stalled write cannot hold
+    the process. Callers emit the decision before calling this (see emit), so a stall here cannot cost the decision."""
+    if _ledger is None or not _CTX["on"]:
+        return None
+    kw.setdefault("latency_ms", (time.monotonic() - _CTX["t0"]) * 1000)
+    return _under_budget(lambda: _ledger.record_row(kw.pop("tool", _CTX["tool"]), _CTX["host"], reply, **kw))
 
 
 def note(msg):
@@ -193,9 +222,13 @@ def _http():
         _http_state = (urllib.request, urllib.error, urllib.request.build_opener(_NoRedirect))
     return _http_state
 
-# Server-side input caps (server/src/kit/tools.mjs). Anything longer would be rejected by the schema, and a
-# schema rejection must not turn into a silent allow, so oversized input is answered with "ask" before any call.
+# Server-side input caps (server/src/kit/tools.mjs). The server would reject anything longer, and a rejection must not turn into a silent allow, so
+# guard_outcome cuts or judges over-long input itself (see there): cwd, home and description are cut, a `file_path` is judged whole locally and cut only
+# for a server call, and a `command` is never cut: the local rules judge it whole up to LOCAL_COMMAND_CAP, and a server never sees one over CAPS["command"].
 CAPS = {"command": 20000, "file_path": 2000, "cwd": 1000, "home": 500, "description": 1000}
+# The local rules judge a command whole up to this many chars; above it they are not run and the answer is an ask. Measured: the worst adversarial
+# shape at 40k chars takes ~0.64 s end to end through the runner against the 1.5 s local budget; real corpus: 28 of 94,448 commands exceed 20k, max 55k.
+LOCAL_COMMAND_CAP = 40000
 
 
 class ServerRejected(Exception):
@@ -330,10 +363,12 @@ def render_msg(m, action, nxt=False, inline_why=False):
 class Outcome(object):
     """One party's result: its effect (allow|ask|deny), the reason shown if it asks or denies, and the ledger row to write.
     `msg` is the guard's message (guard_msg / hook_msg); a policy outcome has only `reason`, which stays untouched.
-    Writing the row is deferred until the decision has been printed (a stalled ledger can never cost the decision)."""
+    Writing the row is deferred until the decision has been printed (a stalled ledger can never cost the decision); `row_id` is the
+    written row's decision_id (None until written, or when nothing was)."""
 
     def __init__(self, effect="allow", reason="", reply=None, row=None, stderr=None, tool=None, notice=None, msg=None):
         self.effect, self.reason, self.reply, self.row, self.stderr, self.tool, self.notice, self.msg = effect, reason, reply, row, stderr, tool, notice, msg
+        self.row_id = None
 
     def write(self):
         if self.row is None:
@@ -341,15 +376,27 @@ class Outcome(object):
         kw = dict(self.row)
         if self.tool:
             kw["tool"] = self.tool
-        led(self.reply, **kw)
+        self.row_id = led(self.reply, **kw)
 
 
 LOCAL_SETTLED = ("prefilter", "fail_closed")
 LOCAL_NOTICE = "Jev guard · no server: JEV_MCP_URL / JEV_MCP_TOKEN unset; an unclear command was allowed with no model check. Fix: run install.sh --doctor."
+LOCAL_OFF_NOTICE = "Jev guard · JEV_GUARD_LOCAL=off: every command goes to the server to be judged (model path on)."
+
+
+def model_on():
+    """The model path (kit_guard_command for judging, the Worker fingerprint check of local allows, and the notices about both) is on only
+    when JEV_GUARD_MODEL, trimmed and lower-cased, is exactly `on`. Read on every call; unset or anything else = off (the default)."""
+    return os.environ.get("JEV_GUARD_MODEL", "").strip().lower() == "on"
 
 
 def local_enabled():
     return os.environ.get("JEV_GUARD_LOCAL", "").strip().lower() != "off"
+
+
+def local_off_model():
+    """JEV_GUARD_LOCAL=off with a server configured: the user chose server-only judging, so the model path is on without JEV_GUARD_MODEL=on."""
+    return not local_enabled() and server_configured()
 
 
 def local_timeout():
@@ -417,10 +464,11 @@ def first_unclear_in_session():
         return False
 
 
-LOCAL_DOWN_NOTICE = "Jev guard · OFF: local rules failed to run and no server is set (JEV_MCP_URL / JEV_MCP_TOKEN); commands are unchecked. Fix: run install.sh --doctor."
+LOCAL_DOWN_NOTICE = "Jev guard · OFF: local rules failed to run; commands are unchecked. Fix: run install.sh --doctor."
 
-# The local rules' fingerprint against the server's (hooks/jev-rules-fingerprint.mjs; the server reports its own on GET /health, see
-# server/src/health.mjs). Only a local ALLOW needs it: a local ask or block is honoured whatever the server's rules are.
+# The model path only (JEV_GUARD_MODEL=on): the local rules' fingerprint against the server's (hooks/jev-rules-fingerprint.mjs; the server reports
+# its own on GET /health, see server/src/health.mjs). Only a local ALLOW needs it: a local ask or block is honoured whatever the server's rules
+# are. With the model path off none of this runs: no /health fetch, and the three TRUST_NOTICES below, which describe that path, never fire.
 FP_RE = re.compile(r"[0-9a-f]{64}")
 FP_TTL = 300           # seconds a fingerprint read from the server is trusted (the hot path reads one tiny file and makes no network call)
 FP_TTL_DOWN = 60       # seconds the fact "the server gave none" is remembered, so an offline or older server costs one fetch a minute, not one per command
@@ -600,7 +648,8 @@ def server_rules_fp():
 
 
 def rules_trust(local):
-    """Whether a local allow may stand: "match" (the rules here are byte-identical to the server's), "mismatch" (both known, different),
+    """Only called when the model path is on (JEV_GUARD_MODEL=on; with it off a local allow stands with no check against any server).
+    Whether a local allow may stand: "match" (the rules here are byte-identical to the server's), "mismatch" (both known, different),
     "unverified" (this machine's rules are not the whole release, or the server's fingerprint is unavailable) or "down" (it could not be
     verified AND the server is called down for the next minute: the allow stands locally, unverified, with no server call). "mismatch" and
     "unverified" mean the server decides."""
@@ -637,19 +686,102 @@ def local_down_notice(why):
         return False
 
 
+def server_args(args):
+    """`args` as the server's schema takes them. Only `file_path` can still be over its cap here: the local rules judge a path in full (it is an
+    identifier), so it is cut only now, when it is actually sent to a server."""
+    cap = CAPS["file_path"]
+    if len(args.get("file_path", "")) <= cap:
+        return args
+    return dict(args, file_path=args["file_path"][:cap])
+
+
+def local_down_outcome():
+    """The local rules were on and did not run, and nothing else judges the command: allowed unchecked, and (once per session; a time-budget miss
+    counts first) the user is told."""
+    notice = LOCAL_DOWN_NOTICE if local_down_notice(_CTX["local_why"]) else None
+    return Outcome("allow", row=dict(decision="allow", decided_by="fail_open", fail_reason="local_rules_unavailable", enforced=True), notice=notice)
+
+
+def local_outcome(local):
+    """The decision with the model path off (the default): the local reply stands as it is. No server call, no /health fetch, no trust or
+    no-server notice. A reply the rules flagged but could not judge (decided_by fail_open) is an allow whose row says nobody was asked."""
+    if local is None:
+        if _CTX.get("local_why"):
+            return local_down_outcome()
+        # JEV_GUARD_LOCAL=off and no model path: the user switched off the only judge there is
+        return Outcome("allow", row=dict(decision="allow", decided_by="fail_open", fail_reason="client_config", enforced=True))
+    out = reply_outcome(local)
+    if local.get("decided_by") == "fail_open":
+        out.row["fail_reason"] = "no_upstream"
+    return out
+
+
+def oversize_outcome(local, length, what="command"):
+    """A `command` over CAPS["command"] (never sent to a server), judged whole by the local rules up to LOCAL_COMMAND_CAP (shrink plan 1.6; above
+    it the rules were not run: `local` is None). The local rules' block or ask stands. Anything else is an allow whose row says it was flagged
+    only for its size. With no local result nothing judged the command, and the answer is an ask (fail closed). `what` is "file_path" for a path over
+    its cap that no local rule judged: a server would see only a cut copy of it, so it is an ask too, never a server call."""
+    if local is None:
+        if what == "file_path":
+            why = "file path is %d chars and the local rules did not judge it; a server takes at most %d." % (length, CAPS["file_path"])
+            if MODE == "shadow":
+                return Outcome("allow", row=dict(decision="ask", decided_by="fail_closed", fail_reason="oversize", enforced=False, would_have="ask"),
+                               stderr="jev-guard (shadow): would ask: file path exceeds %d chars\n" % CAPS["file_path"])
+            msg = hook_msg("oversize", why)
+            return Outcome("ask", render_msg(msg, "ask"), row=dict(decision="ask", decided_by="fail_closed", fail_reason="oversize"), msg=msg)
+        if MODE == "shadow":
+            return Outcome("allow", row=dict(decision="ask", decided_by="fail_closed", fail_reason="oversize", enforced=False, would_have="ask"),
+                           stderr="jev-guard (shadow): would ask: command exceeds %d chars\n" % (LOCAL_COMMAND_CAP if length > LOCAL_COMMAND_CAP else CAPS["command"]))
+        if length > LOCAL_COMMAND_CAP:
+            why = "command is %d chars; the guard judges at most %d." % (length, LOCAL_COMMAND_CAP)
+        else:
+            why = "command is %d chars and the local rules could not judge it in time." % length
+        msg = hook_msg("oversize", why)
+        return Outcome("ask", render_msg(msg, "ask"), row=dict(decision="ask", decided_by="fail_closed", fail_reason="oversize"), msg=msg)
+    if local.get("decision") != "allow":
+        return reply_outcome(local)
+    rule = local.get("rule")
+    return Outcome("allow", reply={"rule": rule} if isinstance(rule, str) else None,
+                   row=dict(decision="allow", decided_by="fail_open", fail_reason="oversize", enforced=True, would_have="ask"))
+
+
 def guard_outcome(args):
-    """The guard path: the local rules first, then (only for what they cannot settle) kit_guard_command; returned as an Outcome."""
-    # Oversized input would be rejected by the server schema; a rejection is not a reason to run it unguarded.
+    """The guard path: the local rules decide; with the model path on (JEV_GUARD_MODEL=on) what they cannot settle goes on to
+    kit_guard_command, and a local allow is checked against the server's rules. Returned as an Outcome."""
+    # Over-long input (shrink plan 1.6) is no longer asked about. cwd, home and description are cut to the server schema's caps; a `command` over
+    # CAPS["command"] is never cut: up to LOCAL_COMMAND_CAP the local rules judge it whole (oversize_outcome), above it they are not run and the
+    # answer is an ask; `file_path` stays whole for the local rules and is cut only for a server call (server_args).
+    oversize = None
     for key, cap in CAPS.items():
-        if key in args and len(args[key]) > cap:
-            if key in ("command", "file_path"):
-                if MODE == "shadow":
-                    return Outcome("allow", row=dict(decision="ask", decided_by="fail_closed", fail_reason="oversize", enforced=False, would_have="ask"),
-                                   stderr="jev-guard (shadow): would ask: %s exceeds %d chars\n" % (key, cap))
-                msg = hook_msg("oversize", "%s is %d chars; the guard judges at most %d." % (key, len(args[key]), cap))
-                return Outcome("ask", render_msg(msg, "ask"), row=dict(decision="ask", decided_by="fail_closed", fail_reason="oversize"), msg=msg)
+        if key not in ("command", "file_path") and key in args and len(args[key]) > cap:
             args[key] = args[key][:cap]
-    local = run_local(args)
+    if "command" in args and len(args["command"]) > CAPS["command"]:
+        oversize = len(args["command"])
+    local = None
+    if oversize is None or oversize <= LOCAL_COMMAND_CAP:
+        local = run_local(args)
+    if oversize is not None:
+        return oversize_outcome(local, oversize)
+    if local is None and len(args.get("file_path", "")) > CAPS["file_path"]:
+        return oversize_outcome(None, len(args["file_path"]), "file_path")
+    flipped = not model_on() and local_off_model()
+    if not model_on() and not flipped:
+        return local_outcome(local)
+    out = _model_outcome(args, local)
+    if flipped and out.notice is None and local_off_notice():
+        out.notice = LOCAL_OFF_NOTICE
+    return out
+
+
+def local_off_notice():
+    """True once per session (its own marker): say that JEV_GUARD_LOCAL=off sent the command to the server."""
+    try:
+        return bool(_ledger is not None and _ledger.mark_once("notice-local-off-" + _session_key()))
+    except Exception:
+        return False
+
+
+def _model_outcome(args, local):
     unclear = local_unclear(local)
     trust = None  # set only when a local ALLOW needs the server's rules fingerprint before it can stand
     if local is not None and not unclear and local.get("decided_by") in LOCAL_SETTLED:
@@ -664,7 +796,8 @@ def guard_outcome(args):
             # The server is called down: the local allow stands, unverified, with no server call. The row says what is true: the local rules
             # allowed it and the server was not consulted (fail_open, with the closed code of the failure that opened the window).
             note("local allow stands: the server is called down for the next minute")
-            return Outcome("allow", row=dict(decision="allow", decided_by="fail_open", fail_reason=server_down() or "client_network", enforced=True),
+            hint, would = flag_of(local, unclear)
+            return Outcome("allow", reply=hint, row=dict(decision="allow", decided_by="fail_open", fail_reason=server_down() or "client_network", enforced=True, would_have=would),
                            notice=trust_notice("down"))
         note("local allow not final: the local rules %s the server's; asking the server" % ("differ from" if trust == "mismatch" else "could not be verified against"))
     out = server_outcome(args, local, unclear, verifying=trust is not None)
@@ -673,18 +806,26 @@ def guard_outcome(args):
     return out
 
 
+def flag_of(local, unclear):
+    """What the ledger row of an allow that went on without a server decision can still say: (the rule that flagged it as {"rule": id}, or None;
+    `would_have`). A local allow that converted or flagged an ask (would_have "ask") keeps saying so, like the omp hook; the rule id is kept when the
+    command was flagged or unclear (a rule id, never text)."""
+    would = "ask" if local is not None and local.get("decision") == "allow" and local.get("would_have") == "ask" else None
+    hint = {"rule": local.get("rule")} if (unclear or would) and isinstance(local.get("rule"), str) else None
+    return hint, would
+
+
 def server_outcome(args, local, unclear, verifying=False):
     """The server half of the guard path: send the command to kit_guard_command, and say what stands when it cannot be consulted. `verifying` =
     the call is made only because a local allow could not be verified (it may open the server-down window; an unclear command never does)."""
-    # What the ledger row of a command that goes on without a decision can still say: which rule flagged it (a rule id, never text).
-    hint = {"rule": local.get("rule")} if unclear and isinstance(local.get("rule"), str) else None
+    hint, would = flag_of(local, unclear)
     # `unclear` can hold while the local reply is already an ask (a rule asked on one reading, the model question came from the other):
     # if the server then cannot be consulted, that ask is the decision. Never an allow only because nobody answered the model question.
     stands = local if unclear and local.get("decision") in ("ask", "block") else None
     try:
         signal.signal(signal.SIGALRM, _alarm)
         signal.setitimer(signal.ITIMER_REAL, TIMEOUT + 0.5)
-        r = call_guard(args)
+        r = call_guard(server_args(args))
     except GuardFailOpen as e:
         note("fail-open: %s" % e.why)
         if stands is not None:
@@ -692,10 +833,9 @@ def server_outcome(args, local, unclear, verifying=False):
         if local is None and _CTX.get("local_why") and e.code == "client_config":
             # the local step was on and did not run, and there is no server either: nothing checked this command. Its own closed reason, so the
             # log tells it from "unclear, no server" (those rows have a reply from the rules; these have none).
-            notice = LOCAL_DOWN_NOTICE if local_down_notice(_CTX["local_why"]) else None
-            return Outcome("allow", row=dict(decision="allow", decided_by="fail_open", fail_reason="local_rules_unavailable", enforced=True), notice=notice)
+            return local_down_outcome()
         notice = LOCAL_NOTICE if unclear and e.code == "client_config" and first_unclear_in_session() else None
-        return Outcome("allow", reply=hint, row=dict(decision="allow", decided_by="fail_open", fail_reason=e.code, enforced=True), notice=notice)
+        return Outcome("allow", reply=hint, row=dict(decision="allow", decided_by="fail_open", fail_reason=e.code, enforced=True, would_have=would), notice=notice)
     except (ServerRejected, RedirectRefused) as e:  # server reachable but refused/redirected the call: ask, never allow silently
         if MODE == "shadow":
             return Outcome("allow", row=dict(decision="ask", decided_by="fail_closed", fail_reason="client_rejected", enforced=False, would_have="ask"),
@@ -708,7 +848,7 @@ def server_outcome(args, local, unclear, verifying=False):
             open_server_down(e)  # a network-class failure of an allow's verification call: the server is down for the next minute
         if stands is not None:
             return reply_outcome(stands)
-        return Outcome("allow", reply=hint, row=dict(decision="allow", decided_by="fail_open", fail_reason=_ledger.fail_reason_for(e) if _ledger else "client_network", enforced=True))
+        return Outcome("allow", reply=hint, row=dict(decision="allow", decided_by="fail_open", fail_reason=_ledger.fail_reason_for(e) if _ledger else "client_network", enforced=True, would_have=would))
     finally:
         try:
             signal.setitimer(signal.ITIMER_REAL, 0)
@@ -721,7 +861,9 @@ def reply_outcome(r):
     """A guard reply (the server's, or the local rules' own) as an Outcome: the one place a reply becomes an effect and a ledger row."""
     decision = r.get("decision")
     would = decision if MODE == "shadow" and decision in ("ask", "block") else None
-    row = {"decision": decision, "enforced": would is None, "would_have": would}
+    # an allow the rules flagged (a shrunk ask converted to an allow, or a flag nothing could judge) says so: allow + would_have:"ask", still enforced
+    flagged = "ask" if decision == "allow" and r.get("would_have") == "ask" else None
+    row = {"decision": decision, "enforced": would is None, "would_have": would or flagged}
     if r.get("decided_by") == "fail_closed" and r.get("fail_reason") == "rule_error":
         row["fail_reason"] = "rule_error"  # a server reply carries this in its record; a local reply has none
     msg = guard_msg(r)
@@ -941,15 +1083,115 @@ def conclude(g, policy):
         print(json.dumps(out), flush=True)
     g.write()
     p.write()
+    if final == "ask":
+        # After the decision is out and the rows are written: remember the ask's rows so a PostToolUse can say the command ran. Bounded like a
+        # ledger write, and it can only ever lose that outcome, never change what was printed.
+        _under_budget(lambda: stash_ask(_CTX.get("tool_use_id"), [o.row_id for o in (g, p) if o.effect == "ask"]))
     sys.exit(0)
 
 
-def main():
+# ── outcome of an ask: PostToolUse / PostToolUseFailure (shrink plan 1.9) ───────────────────────────────────────────────
+OUTCOME_EVENTS = ("PostToolUse", "PostToolUseFailure")
+ASKED_LABEL = "asked_ran"
+# Only names that are exactly this prefix + a plain id are ever pruned (a user's own file in a custom ledger directory never matches).
+ASK_NOTE_PREFIX = "jev-ask-note-"
+ASK_NOTE_NAME_RE = re.compile(re.escape(ASK_NOTE_PREFIX) + r"[A-Za-z0-9_-]{1,64}")
+TOOL_USE_ID_RE = re.compile(r"[A-Za-z0-9_-]{1,64}")
+
+
+def ask_note_path(tool_use_id):
+    """Where the note for one asked tool call lives (the ledger's state dir; the name comes from the id alone), or None when `tool_use_id`
+    is not a plain id of 1-64 letters, digits, `_` or `-`: an id with a separator, a dot or any other character is never turned into a path."""
+    if _ledger is None or not isinstance(tool_use_id, str) or not TOOL_USE_ID_RE.fullmatch(tool_use_id):
+        return None
+    return os.path.join(_ledger.state_dir(), ASK_NOTE_PREFIX + tool_use_id)
+
+
+def stash_ask(tool_use_id, row_ids):
+    """Keep the ledger row ids of an ask (a list of UUIDs, nothing else) under the call's tool_use_id: private 0600 file, written
+    atomically, in the ledger's own directory. Notes older than 14 days are removed (only a regular file named exactly `jev-ask-note-<id>`).
+    Never raises."""
+    ids = [i for i in row_ids if isinstance(i, str)]
+    path = ask_note_path(tool_use_id)
+    if path is None or not ids:
+        return
+    d, tmp = os.path.dirname(path), None
     try:
-        event = json.load(sys.stdin)
+        if not _ledger._owned_dir(d):
+            return
+        tmp = "%s.%d.tmp" % (path, os.getpid())
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        try:
+            os.write(fd, json.dumps({"v": 1, "ids": ids}).encode())
+        finally:
+            os.close(fd)
+        os.replace(tmp, path)
+        tmp = None
     except Exception:
-        _CTX["on"], _CTX["t0"] = True, time.monotonic()  # this hook's own tool: the input was unusable, which is worth a row
-        fail_open("stdin was not JSON", "client_input")
+        if tmp:
+            try:
+                os.unlink(tmp)
+            except Exception:
+                pass
+        return
+    try:
+        now = time.time()
+        for n in os.listdir(d):
+            if ASK_NOTE_NAME_RE.fullmatch(n):
+                st = os.lstat(os.path.join(d, n))
+                if stat.S_ISREG(st.st_mode) and now - st.st_mtime > _ledger.MARKER_MAX_AGE:
+                    os.unlink(os.path.join(d, n))
+    except Exception:
+        pass
+
+
+def take_ask_note(tool_use_id):
+    """The row ids stashed for `tool_use_id`, and the note is gone: it is renamed to a name only this process uses, so of two events for one
+    call exactly one gets the ids (the other's rename finds nothing). [] when there is no note, or it is not a small regular file of ours
+    holding at most two UUIDs (a symlink, a FIFO, another owner's file and garbage all give []). Never raises."""
+    path = ask_note_path(tool_use_id)
+    if path is None:
+        return []
+    mine = "%s.%d.claim" % (path, os.getpid())
+    try:
+        os.rename(path, mine)
+    except Exception:
+        return []
+    try:
+        fd = os.open(mine, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid() or st.st_size > 1024:
+                return []
+            data = json.loads(os.read(fd, 1024).decode("utf-8", "replace"))
+        finally:
+            os.close(fd)
+        ids = data.get("ids") if isinstance(data, dict) else None
+        if not isinstance(ids, list) or not 1 <= len(ids) <= 2 or not all(isinstance(i, str) and _ledger._UUID.match(i) for i in ids):
+            return []
+        return ids
+    except Exception:
+        return []
+    finally:
+        try:
+            os.unlink(mine)
+        except Exception:
+            pass
+
+
+def outcome_main(event):
+    """PostToolUse / PostToolUseFailure: the tool call ran. If it was an ask (a note exists for its tool_use_id), append one `asked_ran`
+    outcome row for each of the ask's ledger rows. Prints nothing, exits 0 whatever happens; an event with no note writes no row."""
+    try:
+        for decision_id in take_ask_note(event.get("tool_use_id")):
+            _under_budget(lambda: _ledger.record_outcome(decision_id, ASKED_LABEL))
+    except Exception:
+        pass
+    sys.exit(0)
+
+
+def pre_tool_use(event):
+    """The decision: judge the tool call the event describes, print the stricter of the guard's and the policy's answers, write the rows."""
     tool = event.get("tool_name", "")
     ti = event.get("tool_input") or {}
     policy_input = None
@@ -967,7 +1209,7 @@ def main():
         args = {"tool": "Bash", "command": "grep -r %s %s" % (json.dumps(str(ti["pattern"])), json.dumps(str(ti.get("path") or ".")))}
     else:
         sys.exit(0)  # not a tool this guard covers
-    _CTX["on"], _CTX["t0"], _CTX["session"] = True, time.monotonic(), event.get("session_id")
+    _CTX["on"], _CTX["t0"], _CTX["session"], _CTX["tool_use_id"] = True, time.monotonic(), event.get("session_id"), event.get("tool_use_id")
     if event.get("cwd"):
         args["cwd"] = str(event["cwd"])
     home = os.environ.get("JEV_GUARD_HOME") or os.path.expanduser("~")
@@ -982,6 +1224,17 @@ def main():
         policy = PolicyRun(policy_input, _CTX["t0"] + policy_timeout())
         policy.start()
     conclude(guard_outcome(args), policy)
+
+
+def main():
+    try:
+        event = json.load(sys.stdin)
+    except Exception:
+        _CTX["on"], _CTX["t0"] = True, time.monotonic()  # this hook's own tool: the input was unusable, which is worth a row
+        fail_open("stdin was not JSON", "client_input")
+    if isinstance(event, dict) and event.get("hook_event_name") in OUTCOME_EVENTS:
+        outcome_main(event)
+    pre_tool_use(event)
 
 
 if __name__ == "__main__":

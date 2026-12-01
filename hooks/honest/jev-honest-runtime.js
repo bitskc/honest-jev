@@ -292,29 +292,27 @@ function instructions(level) {
 }
 
 // ── Stop gate (opt-in enforcement, used by hooks/jev-stop-verify.js) ────────
-// JEV_STOP_GATE env ('off'|'verify'|'honest'|'both') > config.json {"stopGate": ...} in userConfigDir() > off.
+// JEV_STOP_GATE env ('off'|'verify'|'honest'|'both'|'on') > config.json {"stopGate": ...} in userConfigDir() > off.
 // Mirrors defaultLevel()'s own env-then-config-then-off shape. Default off: a fresh install (and a fresh
-// `honestLevel`-only config with no `stopGate` key) never blocks a Stop until the user opts in explicitly.
+// `honestLevel`-only config with no `stopGate` key) never blocks a Stop until the user opts in explicitly; the
+// honest level (even strict) does not arm it. 'on' is an alias for 'both'; an invalid value reads as unset.
 const STOP_GATES = ['off', 'verify', 'honest', 'both'];
 function normalizeStopGate(v) {
   if (typeof v !== 'string') return null;
   const n = v.trim().toLowerCase();
+  if (n === 'on') return 'both';
   return STOP_GATES.includes(n) ? n : null;
 }
-function explicitStopGate() {
+// The effective gate: env, then config, else 'off'.
+function resolveStopGate() {
   const env = normalizeStopGate(process.env.JEV_STOP_GATE);
   if (env) return env;
   try {
     const cfg = JSON.parse(fs.readFileSync(configPath(), 'utf8').replace(/^\uFEFF/, ''));
-    return normalizeStopGate(cfg.stopGate);
+    return normalizeStopGate(cfg.stopGate) || 'off';
   } catch {
-    return null;
+    return 'off';
   }
-}
-// The effective gate: an explicit setting (env, then config), else 'off'. Explicit 'off' is distinguishable
-// from unset via explicitStopGate(), so an operator's 'off' can override the strict-level auto-engage.
-function resolveStopGate() {
-  return explicitStopGate() || 'off';
 }
 
 // Claude Code: SessionStart and UserPromptSubmit take raw stdout as context; SubagentStart needs the JSON form.
@@ -337,5 +335,5 @@ module.exports = {
   LEVELS, DEFAULT_LEVEL, claudeDir, statePath, normalizeLevel, defaultLevel, readLevel, setLevel, clearLevel,
   parseCommand, filterSkillBody, instructions, emit, emitSessionStart,
   rules, parseRuleCommand, applyRuleCommand, slugify, defaultRulesPath, userRulesPath, repoRulesPath,
-  userConfigDir, configPath, resolveStopGate, explicitStopGate, legacyNoticeOnce,
+  userConfigDir, configPath, resolveStopGate, normalizeStopGate, legacyNoticeOnce,
 };

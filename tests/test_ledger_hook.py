@@ -71,9 +71,11 @@ class Env:
 
     def __init__(self, **extra):
         self.home = tempfile.mkdtemp(dir=TMP)
-        # JEV_GUARD_LOCAL=off: these tests are about the server path (rule-decided commands would otherwise never reach the stub);
-        # tests/test_local_first.py covers the local rules and passes JEV_GUARD_LOCAL=None to remove the pin.
-        self.env = {"PATH": os.environ["PATH"], "HOME": self.home, "SSL_CERT_FILE": CERT, "JEV_MCP_TOKEN": "stub-token", "JEV_GUARD_LOCAL": "off", **extra}
+        # JEV_GUARD_LOCAL=off and JEV_GUARD_MODEL=on: these tests are about the server path (rule-decided commands would otherwise never reach the
+        # stub, and with the model path off, the default, no server is called at all); tests/test_local_first.py covers the local rules and
+        # passes JEV_GUARD_LOCAL=None to remove the pin, tests/test_shrink_hooks.py the model-off default.
+        self.env = {"PATH": os.environ["PATH"], "HOME": self.home, "SSL_CERT_FILE": CERT, "JEV_MCP_TOKEN": "stub-token", "JEV_GUARD_LOCAL": "off",
+                    "JEV_GUARD_MODEL": "on", **extra}
         self.default_ledger = os.path.join(self.home, ".local", "state", "jev", "ledger.jsonl")
 
     def run(self, hook, stdin, cwd=None, **over):
@@ -475,7 +477,7 @@ class Atomicity(unittest.TestCase):
         self.assertEqual(len({json.loads(ln)["decision_id"] for ln in lines}), self.WORKERS * self.N)
 
 class LedgerStallNeverCostsDecision(unittest.TestCase):
-    """A ledger write that never returns must not cost the decision. The wrapper stubs jev_ledger.record to hang; the
+    """A ledger write that never returns must not cost the decision. The wrapper stubs jev_ledger.record_row to hang; the
     real hook code runs unmodified via importlib. Child stdin carries a Bash event; call_guard is stubbed to block."""
 
     WRAP = r'''
@@ -483,14 +485,14 @@ import importlib.util, signal, sys, time, types
 mode, hook_path = sys.argv[1], sys.argv[2]
 ledger = types.ModuleType("jev_ledger")
 ledger.fail_reason_for = lambda e: "client_network"
-def record(tool, host, reply=None, **kw):
+def record_row(tool, host, reply=None, **kw):
     if mode == "raise":
         raise RuntimeError("unexpected ledger failure")
     if mode == "uninterruptible":
         signal.signal(signal.SIGALRM, signal.SIG_IGN)  # models a write the alarm cannot interrupt
     time.sleep(30)
     return False
-ledger.record = record
+ledger.record_row = record_row
 sys.modules["jev_ledger"] = ledger
 spec = importlib.util.spec_from_file_location("jev_guard_hook", hook_path)
 hook = importlib.util.module_from_spec(spec)
@@ -502,7 +504,7 @@ hook.main()
     HOOK_BUDGET = 5.0  # config/claude-settings-hook.json "timeout": 5
 
     def _spawn(self, mode):
-        env = {"PATH": os.environ["PATH"], "HOME": TMP, "JEV_GUARD_LOCAL": "off"}  # this class is about the ledger stall, on the server path
+        env = {"PATH": os.environ["PATH"], "HOME": TMP, "JEV_GUARD_LOCAL": "off", "JEV_GUARD_MODEL": "on"}  # this class is about the ledger stall, on the server path
         return subprocess.Popen([sys.executable, "-c", self.WRAP, mode, os.path.join(ROOT, "hooks", "jev_guard_hook.py")],
                                 stdin=subprocess.PIPE,
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)

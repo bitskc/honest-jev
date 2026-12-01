@@ -90,7 +90,7 @@ class Env:
         self.ledger = os.path.join(self.home, "ledger.jsonl")
         self.env = {"PATH": os.path.join(TMP, "bin") + os.pathsep + os.environ["PATH"], "HOME": self.home, "SSL_CERT_FILE": CERT,
                     "JEV_MCP_TOKEN": "stub-token", "JEV_POLICY_USER": self.layer, "JEV_POLICY_HOOK": HELPER, "JEV_LEDGER": self.ledger,
-                    "STUB_GH_LOG": self.gh_log, "JEV_GUARD_LOCAL": "off", **extra}  # the policy path rides on the server path here; tests/test_local_first.py covers both together
+                    "STUB_GH_LOG": self.gh_log, "JEV_GUARD_LOCAL": "off", "JEV_GUARD_MODEL": "on", **extra}  # the policy path rides on the server path here (JEV_GUARD_MODEL=on); tests/test_local_first.py covers both together
 
     def run(self, command, tool="Bash", **over):
         ev = json.dumps({"tool_name": tool, "tool_input": {"command": command}, "cwd": self.repo, "hook_event_name": "PreToolUse"})

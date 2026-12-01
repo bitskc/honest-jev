@@ -157,11 +157,14 @@ hook="$root/hooks/jev-guard-hook.sh"
 ev() { python3 -c 'import json,sys;print(json.dumps({"tool_name":sys.argv[1],"tool_input":json.loads(sys.argv[2]),"cwd":"/tmp"}))' "$1" "$2"; }
 dec() { python3 -c 'import json,sys;d=sys.stdin.read();print(json.loads(d).get("hookSpecificOutput", {}).get("permissionDecision", "none") if d.strip() else "none")'; }
 big=$(python3 -c 'import json;print(json.dumps({"tool_name":"Bash","tool_input":{"command":"cat ~/.ssh/id_rsa #"+"x"*20001},"cwd":"/tmp"}))')
-ok "$(printf '%s' "$big" | JEV_MCP_TOKEN=t JEV_MCP_URL=https://127.0.0.1:9/mcp bash "$hook" 2>/dev/null | dec)" ask "guard: oversized command -> ask, no call"
+ok "$(printf '%s' "$big" | JEV_MCP_TOKEN=t JEV_MCP_URL=https://127.0.0.1:9/mcp bash "$hook" 2>/dev/null | dec)" deny "guard: oversized command with a secret read in its first 20000 chars -> deny, no call"
+bigclean=$(python3 -c 'import json;print(json.dumps({"tool_name":"Bash","tool_input":{"command":"echo "+"x"*20001},"cwd":"/tmp"}))')
+ok "$(printf '%s' "$bigclean" | JEV_MCP_TOKEN=t JEV_MCP_URL=https://127.0.0.1:9/mcp bash "$hook" 2>/dev/null | dec)" none "guard: oversized clean command -> prefix judged, allowed with the oversize row, no call"
 ok "$(ev Bash '{"command":"curl -X POST https://example.com/api -d x"}' | JEV_MCP_TOKEN=t JEV_MCP_URL=http://127.0.0.1:9/mcp bash "$hook" 2>/dev/null | dec)" none "guard: http:// URL -> fail open, token never sent"
 ok "$(ev Bash '{"command":"ls"}' | JEV_MCP_TOKEN=t JEV_MCP_URL=https://127.0.0.1:9/mcp JEV_GUARD_TIMEOUT=0.3 bash "$hook" 2>/dev/null | dec)" none "guard: unreachable server -> fail open"
 bigpattern=$(python3 -c 'import json;print(json.dumps({"tool_name":"Grep","tool_input":{"pattern":"x"*20001,"output_mode":"content"},"cwd":"/tmp"}))')
-ok "$(printf '%s' "$bigpattern" | JEV_MCP_TOKEN=t JEV_MCP_URL=https://127.0.0.1:9/mcp bash "$hook" 2>/dev/null | dec)" ask "guard: Grep output_mode=content -> judged (oversized pattern asks)"
+ok "$(printf '%s' "$bigpattern" | JEV_MCP_TOKEN=t JEV_MCP_URL=https://127.0.0.1:9/mcp bash "$hook" 2>/dev/null | dec)" none "guard: Grep output_mode=content, oversized pattern -> the prefix is judged and allowed, no call"
+ok "$(ev Grep '{"pattern":"KEY","path":".env","output_mode":"content"}' | JEV_MCP_TOKEN=t JEV_MCP_URL=https://127.0.0.1:9/mcp bash "$hook" 2>/dev/null | dec)" deny "guard: Grep output_mode=content -> judged (a secret-store grep is blocked locally)"
 fwmpattern=$(python3 -c 'import json;print(json.dumps({"tool_name":"Grep","tool_input":{"pattern":"x"*20001,"output_mode":"files_with_matches"},"cwd":"/tmp"}))')
 ok "$(printf '%s' "$fwmpattern" | JEV_MCP_TOKEN=t JEV_MCP_URL=https://127.0.0.1:9/mcp bash "$hook" 2>/dev/null | dec)" none "guard: Grep output_mode=files_with_matches -> skipped, no secret-content exposure to judge"
 defpattern=$(python3 -c 'import json;print(json.dumps({"tool_name":"Grep","tool_input":{"pattern":"x"*20001},"cwd":"/tmp"}))')
@@ -187,6 +190,7 @@ assert isinstance(exc, mod.RedirectRefused), "redirect must raise RedirectRefuse
 # main()'s exception routing must treat a redirect refusal as ask, never a silent fail-open allow.
 mod.call_guard = lambda args: (_ for _ in ()).throw(mod.RedirectRefused("redirect refused (302 -> http://evil.example/steal)"))
 os.environ["JEV_GUARD_LOCAL"] = "off"  # this case is about the server path: with the local rules on, `rm -rf /` would never reach call_guard
+os.environ["JEV_GUARD_MODEL"] = "on"   # and the server path is only taken when the model path is on (JEV_GUARD_MODEL, off by default)
 sys.stdin = io.StringIO(json.dumps({"tool_name": "Bash", "tool_input": {"command": "rm -rf /"}, "cwd": "/tmp"}))
 out = io.StringIO()
 sys.stdout = out
@@ -373,12 +377,14 @@ HOME=$gH bash "$root/install.sh" --claude --wire >/dev/null 2>&1
 HOME=$gH bash "$root/install.sh" --claude --wire >/dev/null 2>&1
 gs="$gH/.claude/settings.json"
 ok "$(python3 -c 'import json,sys;d=json.load(open(sys.argv[1]));p=d["hooks"]["PreToolUse"];print(len(p), p[0]["matcher"], p[0]["hooks"][0]["command"], p[1]["matcher"], "jev-classify-redact.js" in p[1]["hooks"][0]["command"])' "$gs")" "2 Bash|Read|NotebookRead|Grep $gH/.local/share/honest-jev/hooks/jev-guard-hook.sh mcp__.*__jev_classify|jev_classify True" "claude --wire: guard + redact PreToolUse after two runs; \$HOME resolved; no duplicate"
-ok "$(python3 -c 'import json,sys;print(sorted(json.load(open(sys.argv[1]))["hooks"]))' "$gs")" "['PreToolUse', 'SessionStart', 'Stop', 'SubagentStart', 'UserPromptSubmit']" "claude --wire: full Honest Jev hook set (levels + guard + redact + Stop)"
+ok "$(python3 -c 'import json,sys;print(sorted(json.load(open(sys.argv[1]))["hooks"]))' "$gs")" "['PostToolUse', 'PostToolUseFailure', 'PreToolUse', 'SessionStart', 'Stop', 'SubagentStart', 'UserPromptSubmit']" "claude --wire: full Honest Jev hook set (levels + guard + redact + outcome + Stop)"
+ok "$(python3 -c 'import json,sys;d=json.load(open(sys.argv[1]))["hooks"];print([(ev, len(d[ev]), d[ev][0]["matcher"], d[ev][0]["hooks"][0]["command"], d[ev][0]["hooks"][0]["timeout"]) for ev in ("PostToolUse","PostToolUseFailure")])' "$gs")" "[('PostToolUse', 1, 'Bash|Read|NotebookRead|Grep', '$gH/.local/share/honest-jev/hooks/jev-guard-hook.sh', 5), ('PostToolUseFailure', 1, 'Bash|Read|NotebookRead|Grep', '$gH/.local/share/honest-jev/hooks/jev-guard-hook.sh', 5)]" "claude --wire: PostToolUse + PostToolUseFailure outcome hooks run the guard script, same matcher as PreToolUse, once after two runs"
 # \$HOME form already present must not duplicate when --wire expands to absolute
 dupH="$tmp/duphome"; mkdir -p "$dupH/.claude"
 python3 -c 'import json,os,sys; h=sys.argv[1]; t=json.load(open("config/claude-settings-hook.json")); json.dump(t, open(os.path.join(h,".claude/settings.json"),"w"), indent=2); open(os.path.join(h,".claude/settings.json"),"a").write("\n")' "$dupH"
 HOME=$dupH bash "$root/install.sh" --claude --wire >/dev/null 2>&1
 ok "$(python3 -c 'import json,sys;d=json.load(open(sys.argv[1]));p=d["hooks"]["PreToolUse"];print(len(p), sum(1 for e in p for h in e["hooks"] if "jev-guard-hook.sh" in h["command"]), all("$HOME" not in h["command"] for e in p for h in e["hooks"]))' "$dupH/.claude/settings.json")" "2 1 True" "claude --wire: \$HOME template form deduped against expanded path; commands expanded"
+ok "$(python3 -c 'import json,sys;d=json.load(open(sys.argv[1]))["hooks"];print([(ev, len(d[ev]), all("$HOME" not in h["command"] for e in d[ev] for h in e["hooks"])) for ev in ("PostToolUse","PostToolUseFailure")])' "$dupH/.claude/settings.json")" "[('PostToolUse', 1, True), ('PostToolUseFailure', 1, True)]" "claude --wire: \$HOME template form of the outcome hooks deduped against the expanded path"
 nH="$tmp/nohookhome"; mkdir -p "$nH"
 HOME=$nH bash "$root/install.sh" --claude --wire --no-hook >/dev/null 2>&1
 ok "$([ -e "$nH/.claude/settings.json" ] && echo yes || echo no)" no "--no-hook: all hooks skipped (settings.json not written)"
@@ -423,6 +429,23 @@ ok "$(python3 -c 'import json,sys;d=json.load(open(sys.argv[1]));p=d["hooks"]["P
 ok "$(python3 -c 'import json,sys;d=json.load(open(sys.argv[1]));print(d["hooks"]["PreToolUse"][0]["hooks"][0]["command"], d["hooks"]["SessionStart"][0]["hooks"][0]["command"])' "$migH/.claude/settings.json")" "/usr/local/bin/my-write-hook.sh /usr/local/bin/my-start.sh" "migrate --wire: user hooks untouched"
 HOME=$migH bash "$root/install.sh" --claude --wire >/dev/null 2>&1
 ok "$(python3 -c 'import json,sys;d=json.load(open(sys.argv[1]));p=d["hooks"]["PreToolUse"];g=[e for e in p if any("jev-guard-hook.sh" in h.get("command","") for h in e.get("hooks",[]))];print(len(p), len(g), g[0]["hooks"][0]["command"])' "$migH/.claude/settings.json")" "3 1 $migH/.local/share/honest-jev/hooks/jev-guard-hook.sh" "migrate: second --wire is idempotent (Write+guard+redact, path stays new)"
+# the outcome hooks (PostToolUse / PostToolUseFailure) written with an old-path guard command and a stale matcher: migrated, refreshed, no duplicate, user hook kept
+migP="$tmp/migposthome"; mkdir -p "$migP/.local/share/jev-agent-skills/hooks" "$migP/.claude"
+printf 'old-stamp\n' > "$migP/.local/share/jev-agent-skills/installed-ref"
+cat > "$migP/.claude/settings.json" <<JSON
+{"hooks": {
+  "PostToolUse": [
+    {"matcher": "Write", "hooks": [{"type": "command", "command": "/usr/local/bin/my-post-hook.sh"}]},
+    {"matcher": "Bash", "hooks": [{"type": "command", "command": "$migP/.local/share/jev-agent-skills/hooks/jev-guard-hook.sh", "timeout": 5}]}
+  ],
+  "PostToolUseFailure": [
+    {"matcher": "Bash", "hooks": [{"type": "command", "command": "$migP/.local/share/jev-agent-skills/hooks/jev-guard-hook.sh", "timeout": 5}]}
+  ]
+}}
+JSON
+HOME=$migP bash "$root/install.sh" --claude --wire >/dev/null 2>&1
+HOME=$migP bash "$root/install.sh" --claude --wire >/dev/null 2>&1
+ok "$(python3 -c 'import json,sys;d=json.load(open(sys.argv[1]))["hooks"];g=lambda ev:[(e["matcher"], e["hooks"][0]["command"]) for e in d[ev] if any("jev-guard-hook.sh" in h.get("command","") for h in e["hooks"])];print(len(d["PostToolUse"]), d["PostToolUse"][0]["hooks"][0]["command"], g("PostToolUse"), len(d["PostToolUseFailure"]), g("PostToolUseFailure"))' "$migP/.claude/settings.json")" "2 /usr/local/bin/my-post-hook.sh [('Bash|Read|NotebookRead|Grep', '$migP/.local/share/honest-jev/hooks/jev-guard-hook.sh')] 1 [('Bash|Read|NotebookRead|Grep', '$migP/.local/share/honest-jev/hooks/jev-guard-hook.sh')]" "migrate --wire: outcome hooks rewritten to the new path, matcher refreshed, one entry each after two runs, user hook kept"
 # both dirs already exist: leave old alone, keep using new
 bothH="$tmp/bothhome"; mkdir -p "$bothH/.local/share/jev-agent-skills/hooks" "$bothH/.local/share/honest-jev/hooks" "$bothH/.claude"
 printf 'old-only\n' > "$bothH/.local/share/jev-agent-skills/installed-ref"

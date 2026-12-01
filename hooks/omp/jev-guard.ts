@@ -1,5 +1,7 @@
 // omp (oh-my-pi) hook: the guard rules before every bash/read/grep tool call. The deterministic rules run locally, in this
-// process, first (see "local rules" below); only a command they cannot settle goes to jev-mcp kit_guard_command, if a server is configured.
+// process, first (see "local rules" below) and their answer IS the decision. The model path (jev-mcp kit_guard_command for a
+// command the rules cannot settle, and the rules-fingerprint check of a local allow against the Worker) runs only when
+// JEV_GUARD_MODEL=on (default off) and a server is configured; JEV_GUARD_LOCAL=off with a server configured also turns it on.
 // Install:  cp jev-guard.ts ~/.omp/agent/hooks/pre/jev-guard.ts   (user)   or   .omp/hooks/pre/   (project)
 // Try once: omp --hook /abs/path/jev-guard.ts
 //
@@ -51,7 +53,12 @@ const mcpUrl = (): string => fromEnvOrFile("JEV_MCP_URL"); // e.g. https://<your
 const mcpToken = (): string => fromEnvOrFile("JEV_MCP_TOKEN");
 const timeoutMs = (): number => Number(process.env.JEV_GUARD_TIMEOUT ?? "2") * 1000;
 const shadow = (): boolean => process.env.JEV_GUARD_MODE === "shadow";
-const askNoUi = (): string => process.env.JEV_GUARD_ASK_NO_UI ?? "block"; // "block" | "allow" when "ask" but nobody can answer
+// JEV_GUARD_ASK_NO_UI: what an "ask" the GUARD raises becomes when nobody can answer it (no UI). Default "allow" (outcome no_ui_allowed:
+// the command runs and the row says it was a question nobody answered); "block" restores the hard stop (outcome no_ui). Plan §1.9.
+// It never applies to an ask from the user's own POLICY gate: that always blocks headless (outcome no_ui), whatever this says.
+const askNoUi = (): string => process.env.JEV_GUARD_ASK_NO_UI ?? "allow";
+// JEV_GUARD_MODEL: the model path is on only for exactly `on` (trimmed, any case); unset or anything else is off. Read per call.
+const modelOn = (): boolean => (process.env.JEV_GUARD_MODEL ?? "").trim().toLowerCase() === "on";
 // JEV_GUARD_ASK_AT: risk threshold sent as ask_at, same as hooks/jev_guard_hook.py. Unset, not a plain decimal literal,
 // NaN/Infinity, or outside [0, 1] = server default (the server schema is min 0, max 1).
 const ASK_AT_RE = /^[+-]?(?:[0-9]+\.?[0-9]*|\.[0-9]+)(?:[eE][+-]?[0-9]+)?$/;
@@ -66,16 +73,21 @@ const askAt = (): number | undefined => parseAskAt(process.env.JEV_GUARD_ASK_AT)
 
 // ── local rules (local-first guard) ─────────────────────────────────────────────────────────────────────────────────
 // The deterministic rules (server/src/kit/guard.mjs, shell.mjs, safere.mjs: no npm package) run IN THIS PROCESS before any
-// network call. A command a rule settles is answered from that result and never leaves the machine; only a command the rules
-// cannot settle without a model ("unclear") goes on to the server, and only if one is configured. This file is copied alone
+// network call. With the model path off (the default, JEV_GUARD_MODEL unset) the local reply is the decision: nothing leaves the
+// machine for judging and no server is asked for a fingerprint. With JEV_GUARD_MODEL=on a command a rule settles is still answered
+// from that result, and only a command the rules cannot settle without a model ("unclear") goes on to the server, and only if one is
+// configured. This file is copied alone
 // into ~/.omp/agent/hooks/pre/, so the rules are found by path at run time: $JEV_GUARD_RULES (an absolute path to guard.mjs;
 // when set it is the only candidate; tests use it), else the install.sh tree ~/.local/share/honest-jev/jev-policy/server/src/kit,
-// else the pre-rename install dir. The module is imported once per path and cached. JEV_GUARD_LOCAL=off skips all of this.
+// else the pre-rename install dir. The module is imported once per path and cached. JEV_GUARD_LOCAL=off skips all of this (the server
+// then judges every command, as it did before the local rules existed, and the user is told once per session; no server: nothing judges).
 // The rules run in a worker thread with the same budget as the Claude hook (JEV_GUARD_LOCAL_TIMEOUT, default 1.5 s, clamped
 // to 0.1..1.5). A run that does not finish is killed and treated as "the rules did not run" (#49). The module stays loaded
 // in that worker, so a file rewritten on disk after the first call does not change what this process runs.
+// LOCAL_NOTICE and TRUST_NOTICES describe the model path, so they fire only with JEV_GUARD_MODEL=on; LOCAL_DOWN_NOTICE fires
+// whenever the rules failed to run and no model path stands in for them.
 export const LOCAL_NOTICE = "Jev guard · no server: JEV_MCP_URL / JEV_MCP_TOKEN unset; an unclear command was allowed with no model check. Fix: run install.sh --doctor.";
-export const LOCAL_DOWN_NOTICE = "Jev guard · OFF: local rules failed to run and no server is set (JEV_MCP_URL / JEV_MCP_TOKEN); commands are unchecked. Fix: run install.sh --doctor.";
+export const LOCAL_DOWN_NOTICE = "Jev guard · OFF: local rules failed to run; commands are unchecked. Fix: run install.sh --doctor.";
 export const TRUST_NOTICES: Record<"mismatch" | "unverified" | "down", string> = {
   mismatch: "Jev guard · rules differ: local rules differ from the server's; local allows now go to the server. Fix: run jev-update (or deploy the Worker if this machine is newer), restart; install.sh --doctor shows which.",
   unverified: "Jev guard · rules unchecked: can't confirm local rules match the server's (no answer, an older Worker, or incomplete/symlinked rule files); local allows go to the server. Fix: run install.sh --doctor.",
@@ -232,8 +244,10 @@ export async function localGuard(args: Record<string, unknown>): Promise<LocalVe
   } catch { return { notRun: true }; }
 }
 
-// ── local rules against the server's ────────────────────────────────────────────────────────────────────────────────
-// A local ALLOW is final only when the rules in this process are byte-identical to the rules the server runs: the Worker reports the
+// ── local rules against the server's (JEV_GUARD_MODEL=on only) ──────────────────────────────────────────────────────
+// This check runs only when the model path is on (JEV_GUARD_MODEL=on); with it off (the default) rulesTrust() is never called, /health is
+// never fetched, and a stale Worker cannot affect a local decision. When on: a local ALLOW is final only when the rules in this process are
+// byte-identical to the rules the server runs: the Worker reports the
 // fingerprint of its own rules in the x-jev-rules-fingerprint header of an authenticated GET /health (server/src/health.mjs). It is cached in
 // memory for FP_TTL_MS, so the common command costs no network call. A different fingerprint, or none (an older Worker, no network, a slow
 // answer, this machine's rules not the whole release), means the server decides; a local ask or block is honoured either way.
@@ -314,9 +328,28 @@ export async function rulesTrust(local: LocalVerdict): Promise<RulesTrust> {
   return theirs === null ? "unverified" : "mismatch";
 }
 
-// Server-side input caps (server/src/kit/tools.mjs): over these the schema rejects the call, and a rejection must
-// become "ask", never a silent allow.
+// Server-side input caps (server/src/kit/tools.mjs): over these the schema rejects the call, so a call that would send one is never sent.
+// `command` is judged by the LOCAL rules in FULL up to LOCAL_COMMAND_CAP chars, whatever JEV_GUARD_MODEL says (no fingerprint fetch, no
+// server call, no trust or no-server notice, never cut): block-class -> block, keep-ask -> ask, else ONE `oversize` allow row when the
+// command is over CAPS.command (20000, the server's cap). With no local reply (the rules did not run, or JEV_GUARD_LOCAL=off and no
+// model path) nothing judged it, so the answer is an ask. Over LOCAL_COMMAND_CAP the rules are not run at all and the answer is an ask
+// (fail closed). A block-class pattern is therefore invisible only above LOCAL_COMMAND_CAP, where the answer is an ask anyway.
+// Mirrors hooks/jev_guard_hook.py oversize_outcome().
+// `file_path` is judged in FULL locally (a path is an identifier; the path rules are linear) and is cut to its cap only when it is
+// actually sent to a server (JEV_GUARD_MODEL=on). cwd and home are always cut.
 const CAPS: Record<string, number> = { command: 20000, file_path: 2000, cwd: 1000, home: 500 };
+// The longest command the local rules judge. Measured: the worst adversarial shape at 40k chars takes ~0.64 s end to end through the
+// runner against the 1.5 s local budget; in the real corpus 28 of 94,448 commands exceed 20k, the longest is 55k.
+const LOCAL_COMMAND_CAP = 40000;
+// JEV_GUARD_LOCAL=off with a server configured: shown to the user once per session (it sends every command to the server, the model path).
+export const LOCAL_OFF_NOTICE = "Jev guard · JEV_GUARD_LOCAL=off: every command goes to the server to be judged (model path on).";
+
+/** The first `cap` UTF-16 units of `s` (the unit the server schema counts), never ending in half a surrogate pair. */
+export function capPrefix(s: string, cap: number): string {
+  if (s.length <= cap) return s;
+  const last = s.charCodeAt(cap - 1);
+  return s.slice(0, last >= 0xd800 && last <= 0xdbff ? cap - 1 : cap);
+}
 
 // ── local decision ledger (openspec add-decision-ledger; mirrors hooks/jev_ledger.py) ───────────────────────────────
 // One content-free JSONL row per decision. Rebuilt from allow-list shapes (a value that does not fit becomes null; it
@@ -332,7 +365,7 @@ export const DECIDED_BY = ["prefilter", "jev", "fail_open", "fail_closed", "poli
 export const FAIL_REASONS = [
   "no_upstream", "upstream_error", "timeout", "invalid_response", "oversize",
   "client_config", "client_input", "client_timeout", "client_network", "client_http_5xx", "client_parse", "client_rejected", "rule_error",
-  "local_rules_unavailable", // the hook's local rules did not run (and no server answered)
+  "local_rules_unavailable", // the hook's local rules did not run (and no model path answered: it is off, or no server answered)
 ] as const;
 const WORD = /^[a-z][a-z_]{0,31}$/, RULE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,47}$/, TOOL = /^[a-z][a-z0-9_]{0,31}$/;
 const TIER = /^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$/, HOST = /^[a-z0-9][a-z0-9._-]{0,31}$/;
@@ -473,7 +506,7 @@ export function recordDecision(reply: unknown, o: Parameters<typeof buildRow>[1]
 }
 
 /** A host-observed outcome for a row this hook wrote. Allow-listed shape; never throws. */
-export function recordOutcome(decisionId: string, label: "approved" | "denied" | "no_ui", path?: string | null): boolean {
+export function recordOutcome(decisionId: string, label: "approved" | "denied" | "no_ui" | "no_ui_allowed", path?: string | null): boolean {
   try {
     if (!UUID_RE.test(decisionId) || !WORD.test(label)) return false;
     return appendLine({ v: 1, decision_id: decisionId, label, ts: new Date().toISOString(), subagent_tokens: null, source: "host_observed" }, path);
@@ -488,7 +521,7 @@ export function failCodeFor(e: unknown): (typeof FAIL_REASONS)[number] {
   return "client_network";
 }
 
-type GuardReply = { decision?: string; rule?: string; reason?: string; suggestion?: string; decided_by?: string; fail_reason?: string };
+type GuardReply = { decision?: string; rule?: string; reason?: string; suggestion?: string; decided_by?: string; fail_reason?: string; would_have?: string };
 type McpResult<T> = { kind: "reply"; reply: T } | { kind: "rejected"; detail: string } | { kind: "unavailable"; code: (typeof FAIL_REASONS)[number] };
 
 // One JSON-RPC tools/call over the same transport for the guard and the policy call: https only, bearer from the
@@ -790,14 +823,18 @@ export const renderMsg = (m: Msg, action: string, next = false, inlineWhy = fals
 export default function jevGuard(pi: ExtensionAPI) {
   let noticed = false; // the "no server configured" notice goes out once per session, kept in memory
   let downNoticed = false; // so does the "local rules could not run and no server" notice, with its own flag
+  let localOffNoticed = false; // and the "JEV_GUARD_LOCAL=off sends every command to the server" notice
   const trustNoticed = new Set<RulesTrust>(); // and each of the two "local rules vs the server's" notices
   // `rowId` is the ledger row for this ask (or null). omp hands us the user's answer, so the outcome is host-observed:
-  // approved, denied, or no_ui when nobody could be asked. Ledger writes are deferred with setImmediate: the verdict
+  // approved or denied when a human answered; when nobody could be asked, no_ui_allowed (the default: the command runs) or no_ui
+  // (JEV_GUARD_ASK_NO_UI=block: it is stopped). That default applies to the GUARD's own asks only: `strict` marks an ask that comes from
+  // the user's policy gate (alone or joined with the guard's), or from the guard's fail-closed oversize ask (a command nothing judged), which
+  // with nobody to ask always block, outcome no_ui, whatever JEV_GUARD_ASK_NO_UI says. Ledger writes are deferred with setImmediate: the verdict
   // is returned before any ledger I/O, so a slow filesystem cannot delay the decision. Writes keep FIFO order (the
   // decision row is queued before its outcome). Residual: a synchronous write still blocks the event loop after the
   // verdict has been delivered. recordOutcome never throws.
   // After a decline / no-UI block the agent is told not to re-issue the same command (the Next line).
-  const ask = async (ctx: ToolCallCtx, msg: Msg, rowId: string | null = null, alsoRowId: string | null = null): Promise<Verdict> => {
+  const ask = async (ctx: ToolCallCtx, msg: Msg, rowId: string | null = null, alsoRowId: string | null = null, strict = false): Promise<Verdict> => {
     if (shadow()) { pi.logger?.warn?.(`(shadow) would ask: ${renderMsg(msg, "ask").replace(/\n+/g, " ")}`); return; }
     const ids = [rowId, alsoRowId].filter((x): x is string => !!x); // the guard's row, the policy's row, or both
     if (ctx.hasUI && typeof ctx.ui?.confirm === "function") {
@@ -805,8 +842,9 @@ export default function jevGuard(pi: ExtensionAPI) {
       for (const id of ids) setImmediate(() => recordOutcome(id, ok ? "approved" : "denied"));
       return ok ? undefined : { block: true, reason: renderMsg(msg, "declined", true) };
     }
-    for (const id of ids) setImmediate(() => recordOutcome(id, "no_ui"));
-    return askNoUi() === "allow" ? undefined : { block: true, reason: renderMsg(msg, "needs approval", true) };
+    const allowed = !strict && askNoUi() === "allow";
+    for (const id of ids) setImmediate(() => recordOutcome(id, allowed ? "no_ui_allowed" : "no_ui"));
+    return allowed ? undefined : { block: true, reason: renderMsg(msg, "needs approval", true) };
   };
   const led = (t0: number, reply: unknown, o: Omit<Parameters<typeof buildRow>[1], "host" | "latencyMs">): string | null => {
     const p = prepareDecision(reply, { ...o, host: "omp", latencyMs: Date.now() - t0 });
@@ -816,7 +854,7 @@ export default function jevGuard(pi: ExtensionAPI) {
   };
 
   // a new session may be told once again that the guard has no server
-  pi.on("session_start", async () => { noticed = false; downNoticed = false; trustNoticed.clear(); });
+  pi.on("session_start", async () => { noticed = false; downNoticed = false; localOffNoticed = false; trustNoticed.clear(); });
 
   pi.on("tool_call", async (event: ToolCallEvent, ctx: ToolCallCtx): Promise<Verdict> => {
     try {
@@ -834,43 +872,59 @@ export default function jevGuard(pi: ExtensionAPI) {
         args = { tool: "Bash", command: `grep -r ${JSON.stringify(String(event.input.pattern))} ${JSON.stringify(String(event.input.path ?? "."))}`, cwd: ctx.cwd, home: process.env.HOME };
       }
       if (!args) return;
+      const fullCommand = bash ? String(args.command) : ""; // the policy gate judges the command as given, before any shaping
       const t0 = Date.now();
-      for (const [key, cap] of Object.entries(CAPS)) {
-        const v = args[key];
-        if (typeof v !== "string" || v.length <= cap) continue;
-        if (key === "command" || key === "file_path") {
-          const rowId = led(t0, undefined, { decision: "ask", decidedBy: "fail_closed", failReason: "oversize", enforced: !shadow(), wouldHave: shadow() ? "ask" : null });
-          return ask(ctx, hookMsg("oversize", `${key} is ${v.length} chars; the guard judges at most ${cap}.`), rowId);
-        }
-        args[key] = v.slice(0, cap);
-      }
+      for (const key of ["cwd", "home"]) { const v = args[key]; if (typeof v === "string") args[key] = capPrefix(v, CAPS[key]); }
+      // An over-CAPS.command command is never sent to a server; the local rules judge all of it up to LOCAL_COMMAND_CAP (see CAPS and overRow),
+      // and above that they do not run: the answer is an ask.
+      const overLen = typeof args.command === "string" && args.command.length > CAPS.command ? args.command.length : 0;
+      const oversize = overLen > 0;
+      const overCap = overLen > LOCAL_COMMAND_CAP;
+      const overPath = typeof args.file_path === "string" && args.file_path.length > CAPS.file_path; // judged whole by the local rules; never cut for a server on its own
       const at = askAt();
       if (at !== undefined) args.ask_at = at;
-      const localRaw = await localGuard(args); // a command the rules settle never reaches mcpCall
+      // JEV_GUARD_LOCAL=off with a server configured keeps main's behaviour: every command goes to the server (the model path), said once per session.
+      const localOff = (process.env.JEV_GUARD_LOCAL ?? "").trim().toLowerCase() === "off";
+      const serverConfigured = mcpToken() !== "" && mcpUrl().startsWith("https://");
+      const localOffServer = localOff && serverConfigured;
+      if (localOffServer && !modelOn() && !oversize && !localOffNoticed) { // nothing goes to the server for an oversize command, so nothing to say
+        localOffNoticed = true;
+        try { if (typeof ctx.ui?.notify === "function") ctx.ui.notify(LOCAL_OFF_NOTICE, "warning"); else pi.logger?.warn?.(LOCAL_OFF_NOTICE); } catch { /* a notice never changes a decision */ }
+      }
+      const model = (modelOn() || localOffServer) && !oversize; // the model path (server judging, fingerprint check, its notices) never sees an oversize command
+      const localRaw = overCap ? null : await localGuard(args); // the local reply is the decision unless the model path is on (and then a settled command never reaches mcpCall)
       const local = localRaw !== null && "reply" in localRaw ? localRaw : null;
       const localNotRun = localRaw !== null && !("reply" in localRaw); // enabled, and it did not run
       // The policy path runs concurrently with the guard call. It is opt-in: without a `"trigger"` in the user layer
       // nothing starts. policyDecide never rejects, so a policy failure cannot take the guard's answer down with it.
       const policyCwd = ctx.cwd ?? process.cwd();
       const pending = bash && userLayerHasTrigger(process.env, policyCwd)
-        ? policyDecide(String(args.command), policyCwd, tStart, (reply, o) => led(tStart, reply, o), (m) => pi.logger?.warn?.(m)).catch(() => null)
+        ? policyDecide(fullCommand, policyCwd, tStart, (reply, o) => led(tStart, reply, o), (m) => pi.logger?.warn?.(m)).catch(() => null)
         : Promise.resolve(null);
       const ruleSettled = local !== null && !local.unclear && (local.reply.decided_by === "prefilter" || local.reply.decided_by === "fail_closed");
-      // A local ask or block stands whatever the server's rules are (stricter than the server is safe). A local allow stands when there is no
-      // server to ask, or when the rules in this process are the ones the server runs; otherwise the server decides, and the user is told once.
+      // Model path off (default): the local reply stands, whatever it is; no fingerprint fetch, no kit_guard_command, no trust notice.
+      // Model path on: a local ask or block stands whatever the server's rules are (stricter than the server is safe). A local allow stands
+      // when there is no server to ask, or when the rules in this process are the ones the server runs; otherwise the server decides, and
+      // the user is told once.
       let trust: RulesTrust | null = null;
-      if (ruleSettled && local!.reply.decision === "allow" && mcpToken() !== "" && mcpUrl().startsWith("https://")) trust = await rulesTrust(local!);
-      const settled = ruleSettled && (trust === null || trust === "match");
+      if (model && ruleSettled && local!.reply.decision === "allow" && mcpToken() !== "" && mcpUrl().startsWith("https://")) trust = await rulesTrust(local!);
+      const settled = model ? ruleSettled && (trust === null || trust === "match") : local !== null;
       if ((trust === "mismatch" || trust === "unverified" || trust === "down") && !trustNoticed.has(trust)) {
         trustNoticed.add(trust);
         try { if (typeof ctx.ui?.notify === "function") ctx.ui.notify(TRUST_NOTICES[trust], "warning"); else pi.logger?.warn?.(TRUST_NOTICES[trust]); } catch { /* a notice never changes a decision */ }
       }
+      // The server sees `file_path` only up to its schema cap; the local rules above judged all of it.
+      const sent = typeof args.file_path === "string" && args.file_path.length > CAPS.file_path ? { ...args, file_path: capPrefix(args.file_path, CAPS.file_path) } : args;
       // trust "down": the server is called down for the next minute, so the allow stands locally with no server call. The call's result is then
       // the unavailable result of the failure that opened the window, so the row is the usual fail_open one with that closed code.
+      // Model path off and no local reply (rules switched off or did not run): nothing judges the command, the same shape as "no server".
+      const noJudge = (oversize || overPath) && local === null; // nothing judged an over-cap command or path: no server call with a cut copy of it
       const [answered, pol] = await Promise.all([
-        settled ? Promise.resolve<McpResult<GuardReply>>({ kind: "reply", reply: local!.reply as GuardReply })
+        noJudge ? Promise.resolve<McpResult<GuardReply>>({ kind: "unavailable", code: "client_config" })
+          : settled ? Promise.resolve<McpResult<GuardReply>>({ kind: "reply", reply: local!.reply as GuardReply })
+          : !model ? Promise.resolve<McpResult<GuardReply>>({ kind: "unavailable", code: "client_config" })
           : trust === "down" ? Promise.resolve<McpResult<GuardReply>>({ kind: "unavailable", code: serverDownCode() ?? "client_network" })
-          : mcpCall<GuardReply>("kit_guard_command", args, timeoutMs()),
+          : mcpCall<GuardReply>("kit_guard_command", sent, timeoutMs()),
         pending,
       ]);
       // a network-class failure of the call made only because a local allow could not be verified opens the window (an unclear command never does)
@@ -881,16 +935,26 @@ export default function jevGuard(pi: ExtensionAPI) {
       const g: McpResult<GuardReply> = answered.kind === "unavailable" && local?.unclear && local.reply.decision !== "allow" ? { kind: "reply", reply: local.reply as GuardReply } : answered;
 
       // the guard's own effect and reason (rows and shadow notes exactly as before)
-      let ge: Effect = "allow", gMsg: Msg = hookMsg("check", ""), gRow: string | null = null;
-      if (g.kind === "unavailable") {
-        // fail open. A command the local rules flagged keeps the rule id on its row (an id, never text).
-        const flagged = local?.unclear && typeof local.reply.rule === "string" ? local.reply.rule : undefined;
+      let ge: Effect = "allow", gMsg: Msg = hookMsg("check", ""), gRow: string | null = null, gStrict = false;
+      const localRule = typeof local?.reply.rule === "string" ? local.reply.rule : undefined;
+      // The allow of an over-CAPS.command command is ONE row, this one, in place of the usual row. It says the allow was not a full
+      // judgement (would_have ask) and keeps the rule that flagged it, if any (an id, never text). A block or an ask keeps its normal row.
+      const overRow = (rule: string | undefined) => led(t0, undefined, { decision: "allow", decidedBy: "fail_open", failReason: "oversize", enforced: true, wouldHave: "ask", rule });
+      if (noJudge) {
+        // nothing judged the command (over LOCAL_COMMAND_CAP the rules do not run; otherwise they did not run, timed out or are off): an ask
+        gRow = led(t0, undefined, { decision: "ask", decidedBy: "fail_closed", failReason: "oversize", enforced: !shadow(), wouldHave: shadow() ? "ask" : null });
+        gMsg = hookMsg("oversize", overPath && !oversize ? `file path is ${String(args.file_path).length} chars and the local rules did not judge it; a server takes at most ${CAPS.file_path}.` : overCap ? `command is ${overLen} chars; the guard judges at most ${LOCAL_COMMAND_CAP}.` : `command is ${overLen} chars and the local rules could not judge it in time.`);
+        if (shadow()) pi.logger?.warn?.(`(shadow) would ask: ${renderMsg(gMsg, "ask").replace(/\n+/g, " ")}`); else { ge = "ask"; gStrict = true; }
+      } else if (g.kind === "unavailable") {
+        // fail open. A command the local rules flagged (or converted from an ask) keeps the rule id and would_have on its row.
+        const wouldAsk = local?.reply.decision === "allow" && local.reply.would_have === "ask" ? "ask" : null;
+        const flagged = local?.unclear || wouldAsk ? localRule : undefined;
         // the local step was on and did not run, and there is no server either: nothing checked this command. Its own closed reason, so the log
         // tells it from "unclear, no server" (those rows come with a reply from the rules; these have none).
         const nothingRan = localNotRun && g.code === "client_config";
-        led(t0, undefined, { decision: "allow", decidedBy: "fail_open", failReason: nothingRan ? "local_rules_unavailable" : g.code, rule: flagged });
+        led(t0, undefined, { decision: "allow", decidedBy: "fail_open", failReason: nothingRan ? "local_rules_unavailable" : g.code, rule: flagged, wouldHave: wouldAsk });
         // once per session each, for the user: fixed words, never the model
-        const say = nothingRan ? (downNoticed ? null : LOCAL_DOWN_NOTICE) : local?.unclear && g.code === "client_config" && !noticed ? LOCAL_NOTICE : null;
+        const say = nothingRan ? (downNoticed ? null : LOCAL_DOWN_NOTICE) : model && local?.unclear && g.code === "client_config" && !noticed ? LOCAL_NOTICE : null;
         if (say !== null) {
           if (nothingRan) downNoticed = true; else noticed = true;
           try { if (typeof ctx.ui?.notify === "function") ctx.ui.notify(say, "warning"); else pi.logger?.warn?.(say); } catch { /* a notice never changes a decision */ }
@@ -901,10 +965,18 @@ export default function jevGuard(pi: ExtensionAPI) {
         if (shadow()) pi.logger?.warn?.(`(shadow) would ask: ${renderMsg(gMsg, "ask").replace(/\n+/g, " ")}`); else ge = "ask";
       } else {
         const r = g.reply;
-        const would = shadow() && (r.decision === "ask" || r.decision === "block") ? r.decision : null;
-        const ruleError = r.decided_by === "fail_closed" && r.fail_reason === "rule_error" ? "rule_error" : undefined; // a server reply carries this in its record; a local reply has none
-        gRow = led(t0, r, { decision: r.decision, enforced: would === null, wouldHave: would, failReason: ruleError });
-        if (r.decision === "ask" || r.decision === "block") {
+        const stops = r.decision === "ask" || r.decision === "block";
+        const would = shadow() && stops ? r.decision : null;
+        if (oversize && !stops) overRow(typeof r.rule === "string" ? r.rule : undefined);
+        else {
+          const ruleError = r.decided_by === "fail_closed" && r.fail_reason === "rule_error" ? "rule_error" : undefined; // a server reply carries this in its record; a local reply has none
+          // model path off: a flagged command (rules fail_open) was never put to a model: its own closed reason, Jev was never asked
+          const noUpstream = !model && r.decided_by === "fail_open" ? "no_upstream" : undefined;
+          // a converted (or flagged) allow is still an enforced allow; would_have says it would have asked
+          const converted = r.decision === "allow" && r.would_have === "ask" ? "ask" : null;
+          gRow = led(t0, r, { decision: r.decision, enforced: would === null, wouldHave: would ?? converted, failReason: ruleError ?? noUpstream });
+        }
+        if (stops) {
           gMsg = guardMsg(r);
           if (shadow()) pi.logger?.warn?.(`(shadow) would ${r.decision}: ${renderMsg(gMsg, r.decision).replace(/\n+/g, " ")}`); else ge = r.decision === "block" ? "deny" : "ask";
         }
@@ -917,10 +989,10 @@ export default function jevGuard(pi: ExtensionAPI) {
       }
       const pe: Effect = shadow() || !pol ? "allow" : pol.effect;
       const gRank = EFFECT_RANK[ge], pRank = EFFECT_RANK[pe];
-      if (pRank === 0 || gRank > pRank) return ge === "deny" ? { block: true, reason: renderMsg(gMsg, "block", true, true) } : ge === "ask" ? ask(ctx, gMsg, gRow) : undefined;
-      if (pRank > gRank) return pe === "deny" ? { block: true, reason: pol!.reason } : ask(ctx, policyMsg(pol!.reason), pol!.rowId);
+      if (pRank === 0 || gRank > pRank) return ge === "deny" ? { block: true, reason: renderMsg(gMsg, "block", true, true) } : ge === "ask" ? ask(ctx, gMsg, gRow, null, gStrict) : undefined;
+      if (pRank > gRank) return pe === "deny" ? { block: true, reason: pol!.reason } : ask(ctx, policyMsg(pol!.reason), pol!.rowId, null, true);
       if (pe === "deny") return { block: true, reason: pol!.reason }; // equal and non-allow: the policy's reason
-      return ask(ctx, joinMsg(gMsg, policyMsg(pol!.reason)), gRow, pol!.rowId); // both ask: one prompt, both reasons, both rows get the outcome
+      return ask(ctx, joinMsg(gMsg, policyMsg(pol!.reason)), gRow, pol!.rowId, true); // both ask: one prompt, both reasons, both rows get the outcome; headless it blocks (policy ask)
     } catch {
       return; // never let the guard itself break the session
     }

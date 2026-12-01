@@ -62,7 +62,9 @@ function env(over: Record<string, string | undefined> = {}) {
   try { rmSync(join(FAKE_HOME, ".config", "jev", "env")); } catch { /* no file yet */ }
   const base: Record<string, string | undefined> = {
     JEV_MCP_URL: "https://worker-private.example.workers.dev/mcp", JEV_MCP_TOKEN: "stub-token", JEV_LEDGER: LEDGER,
-    JEV_GUARD_RULES: RULES, JEV_GUARD_LOCAL: undefined, JEV_GUARD_MODE: undefined, JEV_GUARD_ASK_NO_UI: "block", JEV_GUARD_ASK_AT: undefined, ...over,
+    JEV_GUARD_RULES: RULES, JEV_GUARD_LOCAL: undefined, JEV_GUARD_MODE: undefined, JEV_GUARD_ASK_NO_UI: "block", JEV_GUARD_ASK_AT: undefined,
+    JEV_GUARD_MODEL: "on", // this file exercises the model path (server call, fingerprint check, notices): off by default since plan §2 PR-2; the model-off tests pass JEV_GUARD_MODEL: undefined
+    ...over,
   };
   for (const [k, v] of Object.entries(base)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
 }
@@ -307,7 +309,7 @@ test("parity: every row of evals/guard.jsonl, local verdict == direct guardComma
 }, 60000); // every corpus row runs through the rules twice: the default 5 s bun timeout does not scale with a growing corpus or a busy CI host
 
 // ── the local rules could not run (enabled, no reply) and no server answers ──────────────────────────────────────────────────
-const DOWN_NOTICE = "Jev guard · OFF: local rules failed to run and no server is set (JEV_MCP_URL / JEV_MCP_TOKEN); commands are unchecked. Fix: run install.sh --doctor.";
+const DOWN_NOTICE = "Jev guard · OFF: local rules failed to run; commands are unchecked. Fix: run install.sh --doctor.";
 const badRules = (src: string) => { const p = join(mkdtempSync(join(dir, "r-")), "guard.mjs"); writeFileSync(p, src); return p; };
 const NO_SERVER = { JEV_MCP_URL: undefined, JEV_MCP_TOKEN: undefined };
 
