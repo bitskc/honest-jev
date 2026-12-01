@@ -288,7 +288,7 @@ m2 = re.search(r"a hook raises ([\d,]+) asks \(([\d.]+) per 100; ([\d,]+) of the
 if n(m2.group(1)) != hook_asks: bad.append("hook asks %s, expected %d" % (m2.group(1), hook_asks))
 if m2.group(2) != per(hook_asks) or n(m2.group(3)) != r7 or m2.group(4) != per(r7): bad.append("per-100 of the hook asks / irreversible-class is off")
 if m2.group(6) != per(hook_asks + blocks): bad.append("prompts seen per 100 should be %s" % per(hook_asks + blocks))
-row = re.search(r"\| The guard asked about 2\.7 of every 100 commands \| It asks about ([\d.]+) of every 100 \(([\d,]+) of ([\d,]+) replayed commands\): ([\d,]+) irreversible-class commands, ([\d,]+) the rules cannot analyse to the end \(([\d,]+) past the substitution/nesting cap, ([\d,]+) over 40,000 characters\) and ([\d,]+) internal error", t)
+row = re.search(r"\| The guard asked about 3\.0 of every 100 commands on v0\.3\.5 \(2\.7 on main before the shrink\) \| It asks about ([\d.]+) of every 100 \(([\d,]+) of ([\d,]+) replayed commands\): ([\d,]+) irreversible-class commands, ([\d,]+) the rules cannot analyse to the end \(([\d,]+) past the substitution/nesting cap, ([\d,]+) over 40,000 characters\) and ([\d,]+) internal error", t)
 g = [n(x) if "." not in x else x for x in row.groups()]
 if g[0] != per(hook_asks) or g[1] != hook_asks or g[2] != total or g[3] != r7 or g[4] != cap2 + over2 + cap or g[5] != cap + cap2 or g[6] != over2 or g[7] != ie or g[3] + g[4] + g[7] != hook_asks: bad.append("the Upgrading table row disagrees with the measured paragraph: %r" % (g,))
 if abs(2516 / total * 100 - 2.7) > 0.05: bad.append("2.7 per 100 is not 2,516 of the total")
