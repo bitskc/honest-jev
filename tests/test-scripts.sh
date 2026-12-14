@@ -598,27 +598,50 @@ if [ "$(id -u)" = 0 ]; then echo "SKIP hooks refresh: read-only targets (root ig
     ok "$(cat "$rwD/$ro")" "// old" "hooks refresh: read-only $ro stays as it was"
     ok "$(cmp -s "$root/hooks/omp/$other" "$rwD/$other" && echo refreshed)" refreshed "hooks refresh: read-only $ro -> the other hook is still refreshed"
     ok "$(printf '%s\n' "$out" | grep -c '^helper ')" 1 "hooks refresh: read-only $ro -> the rest of the install still runs"
+    ok "$(ls -A "$rwD" | grep -c '^\.jev-')" 0 "hooks refresh: read-only $ro -> no temp file left behind"
   done
 fi
-# (4) doctor: stale -> FAIL + exit 1; current -> ok; absent -> no line
+# the copy is atomic: a temp file beside the hook, renamed over it (new inode; a half-written hook is never at the path omp loads), mode 644, no leftover
+atH="$tmp/atomichome"; atD="$atH/.omp/agent/hooks/pre"; mkdir -p "$atD"; printf '// old\n' > "$atD/jev-guard.ts"; chmod 600 "$atD/jev-guard.ts"
+ino_before=$(stat -c %i "$atD/jev-guard.ts"); HOME=$atH bash "$root/install.sh" --omp >/dev/null 2>&1; ino_after=$(stat -c %i "$atD/jev-guard.ts")
+ok "$([ "$ino_before" != "$ino_after" ] && cmp -s "$rel_g" "$atD/jev-guard.ts" && echo replaced)" replaced "hooks refresh: the release copy arrives by rename (new inode), not an in-place rewrite"
+ok "$(stat -c %a "$atD/jev-guard.ts")" 644 "hooks refresh: the refreshed hook is mode 644"
+ok "$(ls -A "$atD" | grep -c '^\.jev-')" 0 "hooks refresh: no temp file left after a successful refresh"
+if [ "$(id -u)" != 0 ]; then
+  # a read-only DIRECTORY: no temp file can be made, so the (writable) hook is untouched and the install goes on
+  rdH="$tmp/rodirhome"; rdD="$rdH/.omp/agent/hooks/pre"; mkdir -p "$rdD"; printf '// old\n' > "$rdD/jev-guard.ts"; chmod 555 "$rdD"
+  out=$(HOME=$rdH bash "$root/install.sh" --omp 2>&1); rc=$?; chmod 755 "$rdD"
+  ok "$rc $(cat "$rdD/jev-guard.ts") $(printf '%s\n' "$out" | grep -c "^hook  -> could not refresh $rdD/jev-guard.ts$")" "0 // old 1" "hooks refresh: a read-only hook directory -> 'could not refresh', hook unchanged, exit 0"
+fi
+# (4) doctor: stale -> FAIL + exit 1; current -> ok; absent -> no line. The stub server answers every other check, so exit 0 means the hook lines
+# are the only thing that can fail (without one, the missing-server FAIL alone would make every exit code 1).
 hdH="$tmp/hookdoc"; mkdir -p "$hdH/.omp/agent/hooks/pre"; HOME=$hdH bash "$root/install.sh" --omp >/dev/null 2>&1
-hook_doctor() { HOME=$hdH env -u JEV_MCP_URL -u JEV_MCP_TOKEN PATH="$stub:$PATH" bash "$root/install.sh" --doctor 2>&1; }
+hook_doctor() { HOME=$hdH DOCTOR_LOG="$dlog" STUB_TOOLS="$want" JEV_MCP_URL=https://x.example/mcp JEV_MCP_TOKEN=tok PATH="$dstub:$PATH" bash "$root/install.sh" --doctor 2>&1; }
 doc_h=$(hook_doctor); rc=$?
 ok "$(printf '%s\n' "$doc_h" | grep -c 'omp hook')" 0 "doctor: no omp hook installed -> no omp hook line"
+ok "$rc" 0 "doctor: no omp hook installed -> exit 0 (control: nothing else fails in this setup)"
 cp "$rel_g" "$hdH/.omp/agent/hooks/pre/jev-guard.ts"; cp "$rel_h" "$hdH/.omp/agent/hooks/pre/jev-honest.ts"
-doc_h=$(hook_doctor)
+doc_h=$(hook_doctor); rc=$?
 ok "$(printf '%s\n' "$doc_h" | grep -c "^ok   omp hook jev-guard.ts is current ($hdH/.omp/agent/hooks/pre/jev-guard.ts)$")" 1 "doctor: current omp guard hook -> ok line"
+ok "$rc" 0 "doctor: current omp hooks -> exit 0"
 printf '// old\n' > "$hdH/.omp/agent/hooks/pre/jev-guard.ts"
-doc_h=$(hook_doctor); HOME=$hdH env -u JEV_MCP_URL -u JEV_MCP_TOKEN PATH="$stub:$PATH" bash "$root/install.sh" --doctor >/dev/null 2>&1; rc=$?
+doc_h=$(hook_doctor); rc=$?
 ok "$(printf '%s\n' "$doc_h" | grep "^FAIL omp hook")" "FAIL omp hook jev-guard.ts is stale ($hdH/.omp/agent/hooks/pre/jev-guard.ts); run jev-update or ./install.sh --wire" "doctor: stale omp guard hook -> FAIL line naming the path and the fix"
-ok "$rc" 1 "doctor: stale omp guard hook -> exit 1"
+ok "$rc" 1 "doctor: stale omp guard hook -> exit 1 (the hook check is the only failure)"
 ok "$(printf '%s\n' "$doc_h" | grep -c 'omp hook jev-honest.ts is current')" 1 "doctor: ... and the current honest hook still reports ok"
 # a stale SYMLINKED hook: the doctor says jev-update leaves links alone and what to do instead
 ln -sf "$tmp/mine.ts" "$hdH/.omp/agent/hooks/pre/jev-guard.ts"; printf '// old\n' > "$tmp/mine.ts"
-doc_h=$(hook_doctor)
+doc_h=$(hook_doctor); rc=$?
 ok "$(printf '%s\n' "$doc_h" | grep "^FAIL omp hook")" "FAIL omp hook jev-guard.ts is stale ($hdH/.omp/agent/hooks/pre/jev-guard.ts, a symlink: jev-update leaves links alone; update the link target or run ./install.sh --wire)" "doctor: stale symlinked omp hook -> FAIL with advice that matches jev-update"
-cp "$rel_g" "$tmp/mine.ts"; doc_h=$(hook_doctor)
+ok "$rc" 1 "doctor: stale symlinked omp hook -> exit 1"
+cp "$rel_g" "$tmp/mine.ts"; doc_h=$(hook_doctor); rc=$?
 ok "$(printf '%s\n' "$doc_h" | grep -c '^ok   omp hook jev-guard.ts is current')" 1 "doctor: a symlinked omp hook that is current -> ok"
+ok "$rc" 0 "doctor: a current symlinked omp hook -> exit 0"
+# a DANGLING symlink is a hook omp cannot load: the doctor must not stay silent about it
+ln -sf "$tmp/does-not-exist.ts" "$hdH/.omp/agent/hooks/pre/jev-guard.ts"
+doc_h=$(hook_doctor); rc=$?
+ok "$(printf '%s\n' "$doc_h" | grep -c "^FAIL omp hook jev-guard.ts is stale ($hdH/.omp/agent/hooks/pre/jev-guard.ts, a symlink:")" 1 "doctor: a dangling symlinked omp hook -> FAIL, not silence"
+ok "$rc" 1 "doctor: a dangling symlinked omp hook -> exit 1"
 # (5) update.sh end to end (offline curl stub serves this tree as the archive): a stale hook is refreshed, an absent one is not created
 uH="$tmp/updhook"; mkdir -p "$uH/.omp/agent/hooks/pre" "$uH/.claude"; printf '// old\n' > "$uH/.omp/agent/hooks/pre/jev-guard.ts"
 out=$(HOME=$uH PATH="$ustub:$PATH" REPO_ROOT="$root" JEV_REF=main bash "$root/update.sh" --omp 2>&1); rc=$?

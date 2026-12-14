@@ -5,11 +5,12 @@
 #   ./install.sh --project DIR  # project scope: DIR/.omp/skills and DIR/.claude/skills instead of ~
 #   ./install.sh --wire         # ALSO merge the MCP entry + full hook set (Honest Jev + guard + redact + Stop) into the
 #                               # agent config. Backs up first. Token-free (writes ${JEV_MCP_URL}/${JEV_MCP_TOKEN} references only).
-#   ./install.sh --no-hook      # with --wire: skip all hooks
+#   ./install.sh --no-hook      # with --wire: skip all hooks (does not apply to a plain install, which refreshes an omp hook file that already exists)
 #   ./install.sh --save-env     # write JEV_MCP_URL/JEV_MCP_TOKEN from the CURRENT environment to ~/.config/jev/env (0600)
 #   ./install.sh --doctor       # check env, /health, auth and tool count (EXPECTED_TOOLS below). Never prints the token.
 #   ./install.sh --yes          # accepted for scripted use; the installer never prompts
-# Default (no --wire): copies files only; never edits your MCP or settings files and never touches a token.
+# Default (no --wire): copies files only; never edits your MCP or settings files and never touches a token. It replaces an omp hook file that
+# already exists in hooks/pre/ with the release copy (this is what jev-update relies on) and never creates one.
 set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 target=auto; project=""; wire=0; hook=1; doctor=0; saveenv=0; argc=0
@@ -18,7 +19,7 @@ while [ $# -gt 0 ]; do case "$1" in
   --omp) target=omp;; --claude) target=claude;; --both) target=both;;
   --project) [ $# -ge 2 ] || { echo "--project needs DIR" >&2; exit 2; }; project="$2"; shift;;
   --wire) wire=1;; --no-hook) hook=0;; --doctor) doctor=1;; --save-env) saveenv=1;; -y|--yes|--non-interactive) :;;
-  -h|--help) sed -n 2,14p "$0"; exit 0;;
+  -h|--help) sed -n 2,13p "$0"; exit 0;;
   *) echo "unknown arg $1" >&2; exit 2;; esac; shift; done
 if { [ "$saveenv" = 1 ] || [ "$doctor" = 1 ]; } && [ "$argc" -gt 1 ]; then echo "--save-env and --doctor run alone; do not combine them with other flags" >&2; exit 2; fi
 envfile="$HOME/.config/jev/env"; bin="$HOME/.local/bin"
@@ -130,7 +131,8 @@ for l in sys.stdin.read().splitlines():
   # Absent hook: no line (omp is not wired here, or Claude Code only); a symlink is the user's to keep current, so it is compared by content too.
   for f in jev-guard.ts jev-honest.ts; do
     rel="$HOME/.local/share/honest-jev/hooks/omp/$f"; cur="$omp_dir/hooks/pre/$f"
-    [ -e "$cur" ] && [ -f "$rel" ] || continue
+    [ -e "$cur" ] || [ -L "$cur" ] || continue  # a dangling symlink is a hook omp cannot load: reported below, not skipped
+    [ -f "$rel" ] || continue
     if cmp -s "$rel" "$cur"; then ok "omp hook $f is current ($cur)"
     elif [ -L "$cur" ]; then bad "omp hook $f is stale ($cur, a symlink: jev-update leaves links alone; update the link target or run ./install.sh --wire)"
     else bad "omp hook $f is stale ($cur); run jev-update or ./install.sh --wire"; fi
@@ -180,9 +182,11 @@ printf '#!/bin/sh\nexec node "%s" "$@"\n' "$share/jev-policy/scripts/jev-policy-
 copy_skills() { mkdir -p "$1"; for d in "$here"/skills/*/; do n=$(basename "$d"); rm -rf "$1/$n"; cp -r "$d" "$1/$n"; done; echo "skills -> $1"; }
 # Without --wire nothing is wired, but a hook copy omp already loads would stay at the version it was wired with (omp loads it from
 # hooks/pre/, not from $share). So replace each one that EXISTS with the release copy; never create one (that is --wire). A symlink is left
-# alone (said only when it is stale). A copy that fails (read-only file or directory) is reported and the install goes on: the hook stays as it was.
+# alone (said only when it is stale). A copy that cannot be made (read-only file or directory, no space) is reported and the install goes on.
+# The copy goes to a temp file beside the hook and is renamed over it, so omp (or a crash, or a full disk) never sees a half-written hook:
+# on failure the hook stays exactly as it was. The temp name does not end in .ts, so omp would not load a leftover.
 refresh_omp_hooks() {
-  local f
+  local f tmp
   for f in jev-guard.ts jev-honest.ts; do
     if [ -L "$1/$f" ]; then
       cmp -s "$share/hooks/omp/$f" "$1/$f" || echo "note: omp hook $1/$f is stale and is a symlink: jev-update leaves links alone; update the link target or run ./install.sh --wire"
@@ -190,7 +194,13 @@ refresh_omp_hooks() {
     fi
     [ -f "$1/$f" ] || continue
     cmp -s "$share/hooks/omp/$f" "$1/$f" && continue
-    if cp "$share/hooks/omp/$f" "$1/$f"; then echo "hook  -> refreshed $1/$f"; else echo "hook  -> could not refresh $1/$f"; fi
+    tmp=""
+    if [ -w "$1/$f" ] && tmp=$(mktemp "$1/.$f.XXXXXX" 2>/dev/null) && cp "$share/hooks/omp/$f" "$tmp" && chmod 644 "$tmp" && mv -f "$tmp" "$1/$f"; then
+      echo "hook  -> refreshed $1/$f"
+    else
+      [ -z "$tmp" ] || rm -f "$tmp"
+      echo "hook  -> could not refresh $1/$f"
+    fi
   done
 }
 if [ "$target" = omp ] || [ "$target" = both ]; then
