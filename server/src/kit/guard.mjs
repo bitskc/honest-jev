@@ -4203,7 +4203,8 @@ async function guardOnceCore(input, deps, failures) {
   let limit = null;
   if (SHELL_TOOLS.has(tool)) {
     if (tooDeep(command) || ctx.unwrappedScripts.some(tooDeep) || ctx.inputScripts.some((b) => tooDeep(b.body))) limit = { rule: "R10-general-risk", reason: `Nests ( ) or { } more than ${MAX_GROUPING_DEPTH} deep; the guard doesn't analyze that.`, suggestion: R10_OPAQUE_SUGGESTION };
-    else if (command.length > MAX_SUBSTITUTIONS && substitutionCount(command) > MAX_SUBSTITUTIONS) limit = { rule: "R10-general-risk", reason: `Has more than ${MAX_SUBSTITUTIONS} command substitutions; the guard doesn't fully analyze that.`, suggestion: R10_OPAQUE_SUGGESTION };
+    // A quoted-delimiter heredoc body (`cat > f <<'EOF'`) expands nothing, so its backticks and `$(` are text and stay out of the count: a long markdown body would otherwise trip the cap. A body that feeds a script executor (`bash <<'EOF'`, `python3 - <<'PY'`, `| sh`) is read as a script, so any command with such a body keeps the whole-text count.
+    else if (command.length > MAX_SUBSTITUTIONS && substitutionCount(ctx.inputScripts.length ? command : stripHeredocs(command, true)) > MAX_SUBSTITUTIONS) limit = { rule: "R10-general-risk", reason: `Has more than ${MAX_SUBSTITUTIONS} command substitutions; the guard doesn't fully analyze that.`, suggestion: R10_OPAQUE_SUGGESTION };
     else if (procBodies.truncated) limit = { rule: "R10-general-risk", reason: "Nests `<(`/`>(` too deep for the guard to analyze every body.", suggestion: R10_OPAQUE_SUGGESTION };
   }
   if (limit) {
