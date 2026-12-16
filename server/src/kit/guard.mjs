@@ -2787,6 +2787,7 @@ function gitPushFlags(args, lit, raws) {
   if (lit !== null) idx.forEach((j, k) => { if (!lit[j]) nonLit.add(k); });
   const tolerated = new Set(); // operand positions whose non-literal word does not make the push opaque
   const refVars = new Set(); // operand positions that are refspec words with a plain variable in them: tolerated only in a plain push
+  let remote = null; // operand position of the first positional
   const force = (spelling, known = true) => { out.force ??= spelling; if (known) out.forces = true; };
   for (let i = 0; i < argv.length; i++) {
     const a = rdUnquote(argv[i]);
@@ -2818,7 +2819,8 @@ function gitPushFlags(args, lit, raws) {
     } else {
       if (a.startsWith("+")) force(a);
       out.positionals.push(a);
-      if (nonLit.has(i) && isRefVarWord((raws ?? args)[idx[i]])) refVars.add(i);
+      remote ??= i; // the first operand is the remote (or a URL)
+      if (nonLit.has(i) && isRefVarWord((raws ?? args)[idx[i]], remote !== i && !nonLit.has(remote))) refVars.add(i);
     }
   }
   // a ref name only matters to a push that forces or deletes; a plain push of `feat/$B` can only add or fast-forward a ref
@@ -2831,11 +2833,12 @@ const LEASE_WORD_RE = /^--force-with-lease=[\w.\/-]+:([^'"`\\]+)$/;
 /** A refspec or branch word whose only non-literal parts are plain parameter expansions (`$b`, `$1`, `${b}`, `${h:0:8}`), bare or inside one
  *  pair of double quotes: `feat/$b`, `HEAD:refs/heads/$br`, `train-$1:$2`. Its literal part is ref-name characters only (no `@`, so a
  *  variable cannot be a credential in a remote URL) and it must START with a literal ref-name character, never a flag, `+` (force) or `:` (delete): a variable
- *  may continue a name that began as one, but a word that starts with a variable stays opaque (the variable could itself be `--force`). */
-function isRefVarWord(raw) {
+ *  may continue a name that began as one. A word that STARTS with a variable (`$b`, `"$new:refs/heads/$b"`) is accepted only after a literal
+ *  remote: its value is not parsed, so `git push origin $b` assumes `$b` holds a branch name, not `--force`; `git push $r $b` stays opaque. */
+function isRefVarWord(raw, afterLiteralRemote) {
   const body = raw.length > 1 && raw.startsWith('"') && raw.endsWith('"') && !raw.slice(1, -1).includes('"') ? raw.slice(1, -1) : raw;
   const shape = body.replace(SIMPLE_EXPANSION_G, "x"); // anything else (a quote left inside, a backslash, a glob, a substitution) is outside the class below
-  return /^[A-Za-z0-9_.\/~^][\w.\/~^:-]*$/.test(shape) && !body.startsWith("$");
+  return /^[A-Za-z0-9_.\/~^][\w.\/~^:-]*$/.test(shape) && (afterLiteralRemote || !body.startsWith("$"));
 }
 /** `--force-with-lease=<literal ref>:<expected commit>`: the expectation only says what the remote ref must hold for the push to go through, so
  *  a plain variable there (`:$OLD`, `:${old:0:8}`) cannot change which ref is forced or whether the push forces. The ref part stays literal

@@ -380,7 +380,7 @@ test("a force that only appears inside an unquoted comment is not a force: the p
 test("Rule 1: a push word bash may expand keeps the ask; every other spelling stays provable", async () => {
   // opaque: a backslash, any `$`/backtick, an unquoted brace or glob, even without a force
   for (const c of [
-    "git push origin feat\\ure", 'git push origin "a\\b"', 'git push origin "$B"', "git push origin $B",
+    "git push origin feat\\ure", 'git push origin "a\\b"',
     "git push origin $(git branch --show-current)", "git push origin `git branch --show-current`", "git push origin {a,b}", "git push origin {x}", "git push origin feature*", "git push origin f?",
     "git push origin release/{1.0,2.0}", "git push -o $B origin feature", "git push origin $'feature'", "git push origin 'a'\"$B\"", 'git push origin key="$B"', 'git push origin key="a\\b"', "git push origin key=a*b", "git push origin a{b", "git push origin {}x", "git push origin x{}",
   ]) await ask(c);
@@ -412,14 +412,17 @@ test("Rule 1 narrowing: a plain variable in a lease's expected commit does not m
   ]) await ask(c);
 });
 
-test("Rule 1 narrowing: a plain push whose ref name has a plain variable in it is not opaque; a force, a delete or a word that starts with a variable still is", async () => {
+test("Rule 1 narrowing: a plain push whose refspec has a plain variable in it is not opaque; a force, a delete, a variable remote or flag still is", async () => {
   for (const c of [
     "git push origin feat/$B", "git push -q origin HEAD:refs/heads/$br", 'git push origin "HEAD:refs/heads/$br"', "git push -u origin train-$1:$2", "git push origin HEAD:${H}", "git push origin HEAD:backup/${old:0:8}",
     "git push origin HEAD:refs/heads/rescue/$name-$TS &>/dev/null",
+    // a refspec that starts with a variable, after a literal remote
+    "git push origin $B", 'git push -q -u origin "$b"', 'git push origin "$new:refs/heads/$b"', "git push origin $sha:refs/heads/rescue/$name-$TS", "git push --dry-run origin $C:refs/heads/main",
   ]) await allowClean(c);
   for (const c of [
-    "git push origin $B", 'git push origin "$B"', "git push origin $B:refs/heads/x", "git push $R feat", // a word that starts with a variable could be a flag
+    "git push $R feat", "git push $R $B", "git push -u $B", "git push origin +$B", "git push origin :$B", "git push origin $B*", // a variable remote or first word; a + or : head; a glob
     "git push origin +feat/$B", "git push origin :feat/$B", "git push origin feat/$B -f", "git push -f origin feat/$B", "git push --delete origin feat/$B", "git push --mirror origin feat/$B", // forcing, deleting, mirroring
+    "git push origin $B -f", "git push -f origin $B", "git push --force-with-lease origin $B", "git push --delete origin $B",
     "git push --force-with-lease origin HEAD:refs/heads/$B", "git push --force-with-lease=feat:$OLD origin HEAD:refs/heads/$B",
     "git push origin feat/$(git branch --show-current)", "git push origin feat/`date`", "git push origin feat/${B:-main}", "git push origin feat/$B*", "git push origin feat/{$B,x}", // not a plain variable
     "git push https://$KEY@host/r.git", "git push origin https://$KEY@host/r.git", "git push user:$KEY@host/r.git feat", "git push -o $B origin feat", // a credential in the remote; an option value
@@ -555,7 +558,7 @@ test("F15: every redirect form and process substitution is dropped before Rule 1
   for (const c of ["git push -f origin feature &>/dev/null", "git push -f origin feature 2> >(tee e)", "git push -f origin feature >& log"]) await allowWould(c);
   for (const c of [
     "git push -f origin main &>/dev/null", "git push -f origin main &> log", "git push -f origin main &>>log", "git push -f origin main 2> >(tee e)", "git push -f origin main >(tee e)", "git push -f origin main >& log",
-    "git push -f origin main <<< x", "git push origin feat $B &>/dev/null", "git push -f origin $B &>/dev/null",
+    "git push -f origin main <<< x", "git push origin feat $(b) &>/dev/null", "git push -f origin $B &>/dev/null",
     // a `(` hidden in quotes inside a process substitution must not swallow the real operands after it
     "git push >(echo '(') -f origin main", 'git push >(echo "(") -f origin main',
   ]) await ask(c);
