@@ -1188,13 +1188,17 @@ function heredocDelimiters(line) {
   for (const m of line.matchAll(HEREDOC_RE)) {
     if (insideQuotes(line, m.index)) continue;
     const delim = m[2] || m[3] || m[4];
-    if (delim) found.push([delim, m[1] === "-"]);
+    // third item: the delimiter is written in quotes ('EOF' or "EOF"), so the shell expands nothing in the body. `<<\EOF` is not counted
+    // here: its delimiter keeps the backslash in `delim`, so the terminator is never found and the callers' reading of it stays the cautious one.
+    if (delim) found.push([delim, m[1] === "-", m[2] !== undefined || m[3] !== undefined]);
   }
   return found;
 }
 
-/** Remove heredoc BODIES (data, not commands); keep the opening line. */
-export function stripHeredocs(command) {
+/** Remove heredoc BODIES (data, not commands); keep the opening line. With `quotedOnly`, remove only the bodies of heredocs whose delimiter
+ *  is quoted (`<<'EOF'`, `<<"EOF"`): the shell expands nothing in those, so they hold no substitutions. An unquoted body (`<<EOF`) is
+ *  kept, with its terminator line, because `$(...)` and backticks in it run. */
+export function stripHeredocs(command, quotedOnly = false) {
   if (!command || !command.includes("<<")) return command;
   const lines = String(command).split("\n");
   const kept = [];
@@ -1203,10 +1207,12 @@ export function stripHeredocs(command) {
     const line = lines[i];
     kept.push(line);
     i++;
-    for (const [delim, dashed] of heredocDelimiters(line)) {
+    for (const [delim, dashed, quoted] of heredocDelimiters(line)) {
+      const drop = !quotedOnly || quoted;
       while (i < lines.length) {
         const body = lines[i];
         i++;
+        if (!drop) kept.push(body);
         const probe = dashed ? body.replace(/^\t+/, "") : body;
         if (probe.replace(/\r+$/, "") === delim) break;
       }

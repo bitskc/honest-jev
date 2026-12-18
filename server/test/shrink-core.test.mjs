@@ -867,3 +867,35 @@ test("controls: honest pushes with redirects, quoted operator words and process 
   for (const c of ["git push -f origin feat &>/dev/null", "git push -f origin feat 2> >(grep '(' >&2)"]) await allowWould(c);
   for (const c of ["git push -f origin main 2> >(grep '(' >&2)", "git push -f origin main &>/dev/null", "git push >(echo '(') -f origin main"]) await ask(c);
 });
+
+// ── the 256-substitution cap and quoted heredocs (replay of 33k real commands: 14 of the 15 cap asks were `cat > file <<'EOF'` with a markdown body) ──
+const CAP_REASON = /more than 256 command substitutions/;
+const capAsk = async (c) => { const r = await ask(c); assert.match(r.reason, CAP_REASON, `${c.slice(0, 40)} ... is not the cap ask`); return r; };
+const MD = "`code` ".repeat(300); // 300 backticks of plain text, as in a pull-request body
+
+test("cap: backticks inside a quoted heredoc that nothing executes are text and do not trip the 256-substitution cap", async () => {
+  await allowClean(`cat > /tmp/pr-body.md <<'EOF'\n${MD}\nEOF`);
+  await allowClean(`cat > /tmp/pr-body.md <<"EOF"\n${MD}\nEOF`);
+  await allowClean(`cat > body.md <<'EOF'\n${MD}\nEOF\necho written`); // the command continues after the terminator
+  await allowClean(`cat <<-'EOF' > body.md\n\t${MD}\n\tEOF`); // <<- with a tab-indented terminator
+  await allowClean(`cat > a.md <<'A'\n${MD}\nA\ncat > b.md <<'B'\n${MD}\nB`); // two quoted heredocs
+});
+
+test("cap: everything that makes the count real still asks (an unquoted body, an executor, text outside the body, an unprovable spelling)", async () => {
+  await capAsk(`cat > f <<EOF\n${MD}\nEOF`); // unquoted: the shell runs every substitution in it
+  await capAsk(`cat > f <<'EOF'\nhi\nEOF\necho ${subs(300)}`); // 300 real substitutions after the terminator
+  await capAsk(`echo ${subs(300)}; cat > f <<'EOF'\nhi\nEOF`); // ... and before the heredoc
+  await capAsk(`cat > f <<'EOF'\n${MD}\nEOF\ncat > g <<H\n${MD}\nH`); // quoted data plus an unquoted body: only the quoted one is left out, the other still counts
+  await capAsk(`cat > f <<\\EOF\n${MD}\nEOF`); // <<\EOF is not recognised as quoted, so it keeps the whole-text count
+  for (const exec of ["bash", "sh", "zsh", "bash -s"]) await capAsk(`${exec} <<'EOF'\n${MD}\nEOF`); // a shell reads the body as a script
+  await capAsk(`cat <<'EOF' | sh\n${MD}\nEOF`);
+  await capAsk(`python3 - <<'PY'\n${MD}\nPY`); // an interpreter reads its program from the heredoc
+  await capAsk(`xargs -I{} sh <<'EOF'\n${MD}\nEOF`);
+  await capAsk(`cat > f <<'EOF'\n${MD}\nEOF\nbash <<'X'\necho hi\nX`); // one executor body anywhere keeps the whole-text count
+});
+
+test("cap: a command under the cap is unchanged, and quoted-heredoc text never hides a rule that fires outside the body", async () => {
+  await allowClean(`cat > f <<'EOF'\n${"`x` ".repeat(10)}\nEOF`);
+  await block(`cat > f <<'EOF'\n${MD}\nEOF\ncat .env`); // the block outside the heredoc still wins
+  await block(`cat .env <<'EOF'\n${MD}\nEOF`);
+});
