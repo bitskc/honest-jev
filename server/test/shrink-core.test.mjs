@@ -399,6 +399,34 @@ test("Rule 1: a push word bash may expand keeps the ask; every other spelling st
   await allowWould("git push -f origin 'v{1,2}'");
 });
 
+test("Rule 1 narrowing: a plain variable in a lease's expected commit does not make the push opaque; the forced ref must stay literal and not main", async () => {
+  await allowWould("git push --force-with-lease=feat:$OLD origin feat");
+  await allowWould("git push -q --force-with-lease=fix/x:${old:0:8} origin HEAD:refs/heads/fix/x");
+  for (const c of [
+    "git push --force-with-lease=main:$OLD origin feat", // the lease names main
+    "git push --force-with-lease=feat:$OLD origin main", // the forced ref is main
+    "git push --force-with-lease=$R:abc origin feat", // the lease's ref is the variable
+    "git push --force-with-lease=feat:$(git rev-parse HEAD) origin feat", // a substitution is not a plain variable
+    "git push --force-with-lease=feat:${OLD:-x} origin feat", // nor is a default-value expansion
+    "git push --force-with-lease=feat:$OLD origin $B", // any other non-literal word still makes the push opaque
+  ]) await ask(c);
+});
+
+test("Rule 1 narrowing: a plain push whose ref name has a plain variable in it is not opaque; a force, a delete or a word that starts with a variable still is", async () => {
+  for (const c of [
+    "git push origin feat/$B", "git push -q origin HEAD:refs/heads/$br", 'git push origin "HEAD:refs/heads/$br"', "git push -u origin train-$1:$2", "git push origin HEAD:${H}", "git push origin HEAD:backup/${old:0:8}",
+    "git push origin HEAD:refs/heads/rescue/$name-$TS &>/dev/null",
+  ]) await allowClean(c);
+  for (const c of [
+    "git push origin $B", 'git push origin "$B"', "git push origin $B:refs/heads/x", "git push $R feat", // a word that starts with a variable could be a flag
+    "git push origin +feat/$B", "git push origin :feat/$B", "git push origin feat/$B -f", "git push -f origin feat/$B", "git push --delete origin feat/$B", "git push --mirror origin feat/$B", // forcing, deleting, mirroring
+    "git push --force-with-lease origin HEAD:refs/heads/$B", "git push --force-with-lease=feat:$OLD origin HEAD:refs/heads/$B",
+    "git push origin feat/$(git branch --show-current)", "git push origin feat/`date`", "git push origin feat/${B:-main}", "git push origin feat/$B*", "git push origin feat/{$B,x}", // not a plain variable
+    "git push https://$KEY@host/r.git", "git push origin https://$KEY@host/r.git", "git push user:$KEY@host/r.git feat", "git push -o $B origin feat", // a credential in the remote; an option value
+    'git push origin key="$B"', "git push origin feat/$B\\x",
+  ]) await ask(c);
+});
+
 test("F7/I13: a nested or whitespace brace alternative is an unquoted brace word: opaque, so it keeps the ask", async () => {
   for (const c of [
     "git push -f origin {HEAD@{1}:feature,main}", "git push -f origin {main,HEAD@{1}:feature}", "git push -f origin {@{1}:feature,HEAD:main}", "git push -f origin {a@{1},main}",

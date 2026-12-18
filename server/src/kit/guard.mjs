@@ -2783,6 +2783,10 @@ function gitPushFlags(args, lit, raws) {
   const idx = operandIndexes(args, raws);
   const argv = idx.map((i) => args[i]);
   const out = { force: null, forces: false, lease: false, leaseProtected: false, mirror: null, prune: null, delete: false, positionals: [], opaque: lit === null || idx.some((i) => !lit[i]) };
+  const nonLit = new Set(); // operand positions whose source word is not a plain literal (Rule 1)
+  if (lit !== null) idx.forEach((j, k) => { if (!lit[j]) nonLit.add(k); });
+  const tolerated = new Set(); // operand positions whose non-literal word does not make the push opaque
+  const refVars = new Set(); // operand positions that are refspec words with a plain variable in them: tolerated only in a plain push
   const force = (spelling, known = true) => { out.force ??= spelling; if (known) out.forces = true; };
   for (let i = 0; i < argv.length; i++) {
     const a = rdUnquote(argv[i]);
@@ -2797,6 +2801,7 @@ function gitPushFlags(args, lit, raws) {
     if (a === "--force" || a === "--force-if-includes") force(a);
     else if (a.startsWith("--force-with-lease")) {
       out.lease = true;
+      if (nonLit.has(i) && isLeaseExpectWord((raws ?? args)[idx[i]])) tolerated.add(i);
       const eq = a.indexOf("=");
       if (eq > 0 && isProtectedRef(a.slice(eq + 1).split(":")[0])) out.leaseProtected = true; // --force-with-lease=<ref>[:<expect>]
     } else if (a === "--mirror") out.mirror ??= a;
@@ -2813,9 +2818,31 @@ function gitPushFlags(args, lit, raws) {
     } else {
       if (a.startsWith("+")) force(a);
       out.positionals.push(a);
+      if (nonLit.has(i) && isRefVarWord((raws ?? args)[idx[i]])) refVars.add(i);
     }
   }
+  // a ref name only matters to a push that forces or deletes; a plain push of `feat/$B` can only add or fast-forward a ref
+  const plain = !(out.force || out.lease || out.mirror || out.prune || out.delete);
+  if (out.opaque && lit !== null) out.opaque = [...nonLit].some((k) => !tolerated.has(k) && !(plain && refVars.has(k)));
   return out;
+}
+const SIMPLE_EXPANSION_G = /\$(?:[A-Za-z_]\w*|\d|\{[A-Za-z_]\w*(?::\d+(?::\d+)?)?\})/g; // $name, $1, ${name}, ${name:off:len}
+const LEASE_WORD_RE = /^--force-with-lease=[\w.\/-]+:([^'"`\\]+)$/;
+/** A refspec or branch word whose only non-literal parts are plain parameter expansions (`$b`, `$1`, `${b}`, `${h:0:8}`), bare or inside one
+ *  pair of double quotes: `feat/$b`, `HEAD:refs/heads/$br`, `train-$1:$2`. Its literal part is ref-name characters only (no `@`, so a
+ *  variable cannot be a credential in a remote URL) and it must START with a literal ref-name character, never a flag, `+` (force) or `:` (delete): a variable
+ *  may continue a name that began as one, but a word that starts with a variable stays opaque (the variable could itself be `--force`). */
+function isRefVarWord(raw) {
+  const body = raw.length > 1 && raw.startsWith('"') && raw.endsWith('"') && !raw.slice(1, -1).includes('"') ? raw.slice(1, -1) : raw;
+  const shape = body.replace(SIMPLE_EXPANSION_G, "x"); // anything else (a quote left inside, a backslash, a glob, a substitution) is outside the class below
+  return /^[A-Za-z0-9_.\/~^][\w.\/~^:-]*$/.test(shape) && !body.startsWith("$");
+}
+/** `--force-with-lease=<literal ref>:<expected commit>`: the expectation only says what the remote ref must hold for the push to go through, so
+ *  a plain variable there (`:$OLD`, `:${old:0:8}`) cannot change which ref is forced or whether the push forces. The ref part stays literal
+ *  (`leaseProtected` reads it) and any other non-literal word of the push still makes it opaque. */
+function isLeaseExpectWord(raw) {
+  const m = LEASE_WORD_RE.exec(raw);
+  return m !== null && /^[\w.-]+$/.test(m[1].replace(SIMPLE_EXPANSION_G, "x"));
 }
 /** `git branch -D`, a bundle holding D (`-Dv`) or both d and f (`-df`, `-fd`), or delete with force spelled out. */
 function gitBranchForceDelete(args) {
